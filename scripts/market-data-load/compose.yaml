@@ -28,6 +28,7 @@ services:
     ports: ["127.0.0.1:28474:8474"]
   source:
     <<: *tool
+    volumes: ["source-ledger:/run-output"]
     command: [source]
     cpus: ${MDLOAD_SOURCE_CPUS:-1}
     cpuset: ${MDLOAD_SOURCE_CPUSET:-6}
@@ -101,3 +102,4 @@ services:
 volumes:
   database:
   broker:
+  source-ledger:

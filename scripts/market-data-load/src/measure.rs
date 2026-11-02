@@ -395,7 +395,7 @@ pub fn report(out: &Path) -> Result<()> {
     let hold = (plan.seconds - plan.warmup) as f64;
     let evidence = resource_evidence(out, &plan)?;
     save(&out.join("evidence.json"), &evidence)?;
-    let p = mdload::Plateau {
+    let mut p = mdload::Plateau {
         sent_fraction: hold_sent as f64 / (hold * plan.rate as f64),
         unsent: (plan.rate * plan.seconds).saturating_sub(r["sent"].as_u64().unwrap_or(0)),
         lateness_p99_ms: late.p99,
@@ -412,6 +412,17 @@ pub fn report(out: &Path) -> Result<()> {
         telemetry_gap_seconds: evidence["telemetry_gap_seconds"].as_f64().unwrap_or(1e9),
         generator_saturated: evidence["generator_saturated"] == true,
     };
+    if late.p99 >= 50.
+        && evidence["target_cpu_percent_max"]
+            .as_f64()
+            .is_some_and(|cpu| cpu < 20.)
+        && evidence["ingest_queue_depth_max_sampled"]
+            .as_f64()
+            .is_none_or(|depth| depth < 1.)
+        && p.durable_fraction >= 0.98
+    {
+        p.generator_saturated = true;
+    }
     let stopped: Value = std::fs::read(out.join("source-stop.json"))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())

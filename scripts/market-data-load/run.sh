@@ -190,6 +190,7 @@ for ((attempt=0; attempt<60; attempt++)); do
   if (( sent==inserted && outbox==0 )); then break; fi
 done
 "${compose[@]}" stop source
+docker cp "$("${compose[@]}" ps -a -q source):/run-output/." "$MDLOAD_RUN_DIR/"
 "${compose[@]}" run --rm mdload reconcile
 missing=$(jq -r '.missing' "$MDLOAD_RUN_DIR/reconcile.json")
 if (( missing>0 )); then

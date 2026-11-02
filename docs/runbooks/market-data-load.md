@@ -145,8 +145,14 @@ and stop with the exact blocker and completed verification.
 
 ## Decisions made during execution
 
+- The service migrations and startup maintenance create monthly partitions plus
+  defaults. Local catalog inspection confirms this layout; the handoff's default-only
+  statement is superseded by the checked-in implementation and measured catalog.
 - The observed Docker VM has eight CPUs and 4,106,604,544 bytes RAM. Record this
   actual limit, rather than the host's 8 GiB RAM, in every local result.
+- Source ledgers are written to the run-owned Linux Docker volume, then exported
+  after source shutdown. This prevents synchronous Docker Desktop host-bind writes
+  from stalling the generator. Observer and sampler artifacts remain host-bound.
 - The source uses one central millisecond scheduler for both feeds. Sequence-indexed
   timestamps include zeros for unsent events, so failed socket writes cannot become
   expected durable events. Frame ledgers retain explicit sequences per connection.
