@@ -95,8 +95,8 @@ for MDLOAD_TRANSPORT in postgres kafka; do
     confirm "$MDLOAD_HOT"
     confirmed=$last_pass
     if [[ $MDLOAD_HOT == false ]]; then uniform_confirmed=$confirmed; fi
-    MDLOAD_SECONDS=1800 run_plateau "soak-$MDLOAD_HOT" "$((confirmed*70/100))" 1800 0 > /dev/null
   done
+  MDLOAD_HOT=true run_plateau soak-hot "$((confirmed*70/100))" 1800 0 > /dev/null
   export MDLOAD_HOT=false
   MDLOAD_PROFILE=unconstrained ramp unconstrained 100
   MDLOAD_LATENCY_MS=1 ramp latency-1ms 100
