@@ -1,5 +1,19 @@
 # Local market-data capacity and recovery
 
+## MVP scope
+
+The MVP covers the synthetic source, authenticated observer, samplers, successful-send
+ledger, exact reconciliation, report generation, and isolated PostgreSQL/Redpanda
+operation. Run `scripts/market-data-load/smoke.sh` for short correctness checks of
+both transports. Smoke tests bypass the quiet-host wait and do not establish
+performance acceptance. These use two symbols at 50 events/s for 30 seconds and require
+stock/crypto delivery and reconnects with a cursor.
+
+The long campaign, confirmed throughput limits, soak, overhead measurement, and
+live F1–F9 recovery matrix are deferred. `campaign.sh` and fault controls are
+experimental scaffolding, not a validated capacity claim. See the
+[local validation report](../performance/market-data-local-baseline.md).
+
 ## Boundary and prerequisites
 
 Run only in the `indus-system-validation` implementation worktree. Do not use the
@@ -151,8 +165,8 @@ and stop with the exact blocker and completed verification.
 - The observed Docker VM has eight CPUs and 4,106,604,544 bytes RAM. Record this
   actual limit, rather than the host's 8 GiB RAM, in every local result.
 - Source ledgers are written to the run-owned Linux Docker volume, then exported
-  after source shutdown. This prevents synchronous Docker Desktop host-bind writes
-  from stalling the generator. Observer and sampler artifacts remain host-bound.
+  after source shutdown. This removes host-bind I/O from the generator, while VM
+  pauses can still invalidate runs. Observer and sampler artifacts remain host-bound.
 - The source uses one central millisecond scheduler for both feeds. Sequence-indexed
   timestamps include zeros for unsent events, so failed socket writes cannot become
   expected durable events. Frame ledgers retain explicit sequences per connection.

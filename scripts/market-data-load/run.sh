@@ -21,6 +21,11 @@ cleanup() {
   if [[ -n ${sampler_pid:-} ]]; then kill "$sampler_pid" 2>/dev/null || true; wait "$sampler_pid" 2>/dev/null || true; fi
   if [[ -n ${fault_pid:-} ]]; then kill "$fault_pid" 2>/dev/null || true; fi
   curl -fsS -X POST http://127.0.0.1:28090/stop >/dev/null 2>&1 || true
+  if [[ ${source_exported:-false} != true ]]; then
+    "${compose[@]}" stop source >/dev/null 2>&1 || true
+    local_source_id=$("${compose[@]}" ps -a -q source 2>/dev/null || true)
+    if [[ -n $local_source_id ]]; then docker cp "$local_source_id:/run-output/." "$MDLOAD_RUN_DIR/" >/dev/null 2>&1 || true; fi
+  fi
   "${compose[@]}" logs --no-color > "$MDLOAD_RUN_DIR/containers.log" 2>&1 || true
   "${compose[@]}" down -v --remove-orphans > "$MDLOAD_RUN_DIR/cleanup.log" 2>&1 || true
 }
@@ -33,10 +38,11 @@ free_kb=$(df -Pk "$root" | awk 'NR==2 {print $4}')
 if (( free_kb < 10485760 )); then echo 'Disk below 10 GiB; not starting' >&2; exit 1; fi
 # Noise gate: at most five minutes, then label the plateau noisy instead of claiming isolation.
 load_value() { uptime | awk -F'load averages?: ' '{print $2}' | awk '{gsub(",","",$1); print $1}'; }
-for ((attempt=0; attempt<150; attempt++)); do
-  load=$(load_value)
-  if awk "BEGIN {exit !($load <= 4)}"; then break; fi
+noise_deadline=$((SECONDS+${MDLOAD_NOISE_WAIT_SECONDS:-300}))
+load=$(load_value)
+while awk "BEGIN {exit !($load > 4)}" && (( SECONDS<noise_deadline )); do
   sleep 2
+  load=$(load_value)
 done
 printf '%s\n' "$load" > "$MDLOAD_RUN_DIR/start-load.txt"
 docker info --format '{{json .}}' > "$MDLOAD_RUN_DIR/docker-info.json"
@@ -191,6 +197,7 @@ for ((attempt=0; attempt<60; attempt++)); do
 done
 "${compose[@]}" stop source
 docker cp "$("${compose[@]}" ps -a -q source):/run-output/." "$MDLOAD_RUN_DIR/"
+source_exported=true
 "${compose[@]}" run --rm mdload reconcile
 missing=$(jq -r '.missing' "$MDLOAD_RUN_DIR/reconcile.json")
 if (( missing>0 )); then

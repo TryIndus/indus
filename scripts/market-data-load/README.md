@@ -5,6 +5,14 @@ uses the service as a path dependency to calculate exact deterministic event IDs
 The local stack owns its Compose network, database, Redpanda topics and volumes.
 Nothing here authorizes production access.
 
+## MVP validation
+
+Run `scripts/market-data-load/smoke.sh` after building the local images. It checks
+30-second, two-symbol runs through PostgreSQL and Redpanda, exact durable
+reconciliation, both SSE routes, and reconnects with a cursor. A smoke run is a
+correctness check, not a capacity result. The extended campaign and recovery
+scenarios remain experimental until a full campaign is completed.
+
 See [the runbook](../../docs/runbooks/market-data-load.md) for prerequisites,
 builds, configuration, safety limits and interpretation, and
 [the local report](../../docs/performance/market-data-local-baseline.md) for results.
