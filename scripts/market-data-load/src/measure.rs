@@ -424,6 +424,17 @@ fn metric(text: &str, name: &str) -> Option<f64> {
     })
 }
 fn resource_evidence(out: &Path, plan: &Plan) -> Result<Value> {
+    let config: Value = std::fs::read(out.join("compose-resolved.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(json!({}));
+    let vm: Value = serde_json::from_slice(&std::fs::read(out.join("docker-info.json"))?)?;
+    let cpu_value = &config["services"]["source"]["cpus"];
+    let source_cpus = cpu_value
+        .as_f64()
+        .or_else(|| cpu_value.as_str().and_then(|s| s.parse().ok()))
+        .filter(|n| *n > 0.)
+        .unwrap_or(vm["NCPU"].as_f64().unwrap_or(1.));
     let mut memory_max = 0f64;
     let mut source_cpu_max = 0f64;
     let mut target_cpu_max = 0f64;
@@ -541,7 +552,7 @@ fn resource_evidence(out: &Path, plan: &Plan) -> Result<Value> {
     };
     Ok(
         json!({"resource_ok":stats_count>0 && !restarts && memory_max<80.,"memory_percent_max":memory_max,"source_cpu_percent_max":source_cpu_max,"target_cpu_percent_max":target_cpu_max,
-        "generator_saturated":source_cpu_max>85.,"telemetry_gap_seconds":max_gap,"lag_ok":lag_ok,"journal_lag_seconds":lag_p,"kafka_lag_slope":kafka_slope,
+        "generator_saturated":source_cpu_max/source_cpus>85.,"source_allocated_cpus":source_cpus,"source_cpu_percent_normalized_max":source_cpu_max/source_cpus,"telemetry_gap_seconds":max_gap,"lag_ok":lag_ok,"journal_lag_seconds":lag_p,"kafka_lag_slope":kafka_slope,
         "publish_duration_seconds_sum":publish_sum,"publish_attempts":publish_count,"publish_histogram":publish_hist,"consume_persist_histogram":consume_hist,"ingest_queue_depth_max_sampled":queue_max}),
     )
 }

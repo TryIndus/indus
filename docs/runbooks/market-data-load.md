@@ -67,7 +67,7 @@ Default resource profile `prod-shaped`: target 2 CPUs / 1 GiB; PostgreSQL 2 CPUs
 1 GiB, 256 MiB shared buffers and 100 connections; source 1 CPU; Redpanda 1 CPU,
 512 MiB internal memory. On an eight-CPU VM the target uses cores 0–1 and source
 core 6. With fewer than seven CPUs affinity is omitted and recorded. An
-`unconstrained` comparison removes CPU/memory limits; affinity remains separate.
+`unconstrained` comparison removes CPU/memory limits and affinity.
 These limits cannot reproduce burst credits, EBS, RDS I/O or network behavior.
 
 For the observer challenge only, set `MDLOAD_SLOW_OBSERVER=true`,

@@ -13,6 +13,7 @@ compose=(docker compose -p indus-mdload -f "$dir/compose.yaml")
 if [[ $MDLOAD_TRANSPORT == kafka ]]; then compose+=(--profile kafka); fi
 if [[ $MDLOAD_PROFILE == unconstrained ]]; then
   export MDLOAD_DB_CPUS=0 MDLOAD_DB_MEMORY=0 MDLOAD_SOURCE_CPUS=0 MDLOAD_TARGET_CPUS=0 MDLOAD_TARGET_MEMORY=0 MDLOAD_BROKER_CPUS=0
+  export MDLOAD_SOURCE_CPUSET="" MDLOAD_TARGET_CPUSET=""
 fi
 cpus=$(docker info --format '{{.NCPU}}')
 if (( cpus < 7 )); then export MDLOAD_SOURCE_CPUSET="" MDLOAD_TARGET_CPUSET=""; fi
@@ -41,6 +42,7 @@ docker info --format '{{json .}}' > "$MDLOAD_RUN_DIR/docker-info.json"
 docker system df > "$MDLOAD_RUN_DIR/docker-disk.txt"
 git -C "$root" rev-parse HEAD > "$MDLOAD_RUN_DIR/commit.txt"
 "${compose[@]}" config > "$MDLOAD_RUN_DIR/compose-resolved.yaml"
+"${compose[@]}" config --format json > "$MDLOAD_RUN_DIR/compose-resolved.json"
 docker image inspect indus-mdload:local "${MDLOAD_SERVICE_IMAGE:-indus-mdload-market-data:local}" > "$MDLOAD_RUN_DIR/images.json"
 "${compose[@]}" up -d --wait postgres toxiproxy source
 for attempt in $(seq 1 30); do

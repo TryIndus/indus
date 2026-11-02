@@ -197,7 +197,7 @@ async fn connection(s: S, mut socket: WebSocket) {
                 }
                 let text=serde_json::to_string(&wire_events).unwrap();
                 let payload_bytes=text.len();
-                if sink.send(Message::Text(text.into())).await.is_err() { queued.fetch_sub(count,Ordering::Relaxed); break; }
+                if sink.send(Message::Text(text.into())).await.is_err() { queued.fetch_sub(count,Ordering::Relaxed); s.unsent.fetch_add(count,Ordering::Relaxed); break; }
                 let sequences:Vec<u64>=frame.events.iter().map(|v|v["i"].as_u64().unwrap()).collect();
                 let result=(|| -> Result<()> {
                     let mut guard=s.ledger.lock().unwrap();
