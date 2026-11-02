@@ -1,8 +1,9 @@
 use indus_market_data::{
-    direct::run_journal_fanout,
+    direct::{PostgresPublisher, run_journal_fanout},
     event::NormalizedEvent,
     health::ServiceHealth,
-    kafka::KafkaRecord,
+    kafka::{EventPublisher, KafkaRecord},
+    metrics::Metrics,
     persistence::{EventStore, PersistOutcome, PostgresStore},
     provider::{FeedKind, parse_message},
     streaming::StreamHub,
@@ -90,14 +91,19 @@ async fn direct_events_commit_without_kafka_offsets_and_replay_from_the_journal(
     .await
     .unwrap();
 
-    assert_eq!(
-        store.persist_direct(&event).await.unwrap(),
-        PersistOutcome::Stored
-    );
-    assert_eq!(
-        store.persist_direct(&event).await.unwrap(),
-        PersistOutcome::Duplicate
-    );
+    let metrics = Metrics::new().unwrap();
+    let publisher = PostgresPublisher::new(store.clone(), metrics.clone());
+    publisher
+        .publish(std::slice::from_ref(&event))
+        .await
+        .unwrap();
+    publisher
+        .publish(std::slice::from_ref(&event))
+        .await
+        .unwrap();
+    assert_eq!(metrics.persisted.get(), 1);
+    assert_eq!(metrics.duplicates.get(), 1);
+    assert_eq!(metrics.rejected.get(), 0);
     let position = sqlx::query_as::<_, (Option<i32>, Option<i64>)>(
         "SELECT partition_id, offset_id FROM market_data.consumed_events WHERE event_id = $1",
     )
@@ -125,6 +131,7 @@ async fn direct_events_commit_without_kafka_offsets_and_replay_from_the_journal(
         store,
         hub.clone(),
         health.clone(),
+        metrics.clone(),
         16,
         receiver,
     ));
@@ -146,6 +153,8 @@ async fn direct_events_commit_without_kafka_offsets_and_replay_from_the_journal(
     let replay = hub.subscribe(event.symbol(), Some("missing-cursor"));
     assert!(replay.replay_gap);
     assert!(replay.replay.iter().any(|entry| entry.id == id.to_string()));
+    assert!(metrics.journal_fanout_rows.get() >= 1);
+    assert!(metrics.journal_cursor.get() > cursor);
     shutdown.send(true).unwrap();
     fanout.await.unwrap().unwrap();
 }

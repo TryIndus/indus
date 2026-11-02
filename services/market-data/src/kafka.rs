@@ -217,7 +217,10 @@ pub async fn run_consumer<S: EventStore + 'static>(
                         offset: message.offset(),
                     };
                     loop {
-                        match store.persist(&record).await {
+                        let timer = metrics.consume_persist_duration_seconds.start_timer();
+                        let outcome = store.persist(&record).await;
+                        timer.observe_duration();
+                        match outcome {
                             Ok(PersistOutcome::Stored) => { metrics.persisted.inc(); break; }
                             Ok(PersistOutcome::Duplicate) => { metrics.duplicates.inc(); break; }
                             Ok(PersistOutcome::Rejected) => { metrics.rejected.inc(); break; }

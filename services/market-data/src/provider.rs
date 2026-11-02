@@ -218,6 +218,7 @@ async fn run_feed(
             &secret,
             &tx,
             &health,
+            &metrics,
             &mut shutdown,
         )
         .await
@@ -249,6 +250,7 @@ async fn connect_and_consume(
     secret: &str,
     tx: &mpsc::Sender<NormalizedEvent>,
     health: &ServiceHealth,
+    metrics: &Metrics,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), ProviderError> {
     let (mut socket, _) = connect_async(url)
@@ -283,6 +285,7 @@ async fn connect_and_consume(
             }
             incoming = socket.next() => match incoming {
                 Some(Ok(Message::Text(payload))) => {
+                    metrics.upstream_frames.inc();
                     for event in parse_message(&payload, feed)? {
                         tx.send(event).await.map_err(|_| ProviderError::Connection("ingestion pipeline closed".into()))?;
                     }
