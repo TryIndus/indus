@@ -1,0 +1,103 @@
+name: indus-mdload
+x-tool: &tool
+  image: indus-mdload:local
+  volumes: ["${MDLOAD_RUN_DIR:?set an absolute run directory}:/run-output"]
+  environment: &tool-env
+    MDLOAD_OUT: /run-output
+    MDLOAD_TARGET: http://market-data:8081
+    DATABASE_URL: postgres://mdload:mdload-local@postgres:5432/mdload
+services:
+  postgres:
+    image: postgres:17.10-alpine
+    cpus: ${MDLOAD_DB_CPUS:-2}
+    mem_limit: ${MDLOAD_DB_MEMORY:-1g}
+    command: [postgres, -c, shared_buffers=256MB, -c, max_connections=100]
+    environment:
+      POSTGRES_DB: mdload
+      POSTGRES_USER: mdload
+      POSTGRES_PASSWORD: mdload-local
+    ports: ["127.0.0.1:25432:5432"]
+    volumes: ["database:/var/lib/postgresql/data"]
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U mdload -d mdload"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy@sha256:9378ed52a28bc50edc1350f936f518f31fa95f0d15917d6eb40b8e376d1a214e
+    ports: ["127.0.0.1:28474:8474"]
+  source:
+    <<: *tool
+    command: [source]
+    cpus: ${MDLOAD_SOURCE_CPUS:-1}
+    cpuset: ${MDLOAD_SOURCE_CPUSET:-6}
+    ports: ["127.0.0.1:28090:8090"]
+  market-data:
+    image: ${MDLOAD_SERVICE_IMAGE:-indus-mdload-market-data:local}
+    cpus: ${MDLOAD_TARGET_CPUS:-2}
+    cpuset: ${MDLOAD_TARGET_CPUSET:-0-1}
+    mem_limit: ${MDLOAD_TARGET_MEMORY:-1g}
+    environment:
+      MARKET_BIND_ADDR: 0.0.0.0:8081
+      DATABASE_URL: postgres://mdload:mdload-local@toxiproxy:5432/mdload
+      MARKET_INGESTION_ENABLED: "true"
+      MARKET_SYMBOLS: ${MDLOAD_SYMBOLS:?set generated symbols}
+      EVENT_TRANSPORT: ${MDLOAD_TRANSPORT:-postgres}
+      ALPACA_API_KEY: synthetic-key
+      ALPACA_SECRET_KEY: synthetic-secret
+      ALPACA_STOCK_WS_URL: ws://source:8090/stocks
+      ALPACA_CRYPTO_WS_URL: ws://source:8090/crypto
+      MARKET_JWT_HS256_SECRET: indus-mdload-disposable-secret
+      MARKET_JWT_ISSUER: http://mdload.local
+      MARKET_JWT_AUDIENCE: mdload
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      KAFKA_TRANSACTIONAL_ID: indus-mdload-producer
+      KAFKA_GROUP_ID: indus-mdload-writer
+      KAFKA_SECURITY_PROTOCOL: PLAINTEXT
+    ports: ["127.0.0.1:28081:8081"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      source: {condition: service_started}
+      toxiproxy: {condition: service_started}
+  observer:
+    <<: *tool
+    command: [observer]
+  collector:
+    <<: *tool
+    command: [collect]
+  mdload:
+    <<: *tool
+    profiles: [tools]
+    command: [report]
+  redpanda:
+    profiles: [kafka]
+    image: docker.redpanda.com/redpandadata/redpanda:v25.2.1
+    cpus: ${MDLOAD_BROKER_CPUS:-1}
+    command:
+      - redpanda
+      - start
+      - --overprovisioned
+      - --smp=1
+      - --memory=512M
+      - --reserve-memory=0M
+      - --node-id=0
+      - --check=false
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:29092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://127.0.0.1:29092
+    ports: ["127.0.0.1:29092:29092"]
+    volumes: ["broker:/var/lib/redpanda/data"]
+    healthcheck:
+      test: [CMD, rpk, cluster, health, --exit-when-healthy]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+  redpanda-init:
+    profiles: [kafka]
+    image: docker.redpanda.com/redpandadata/redpanda:v25.2.1
+    entrypoint: [/bin/bash, -ec]
+    command: ["for topic in market.bars.v1 market.quotes.v1; do rpk topic create $$topic --partitions 1 --brokers redpanda:9092; done"]
+    depends_on:
+      redpanda: {condition: service_healthy}
+volumes:
+  database:
+  broker:

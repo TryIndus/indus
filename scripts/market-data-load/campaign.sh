@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Sequential campaign. Every plateau owns a fresh database; source and target never share CPU sets.
+set -euo pipefail
+dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+campaign="$dir/runs/campaign-$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir -p "$campaign"
+run_plateau() {
+  local label=$1 rate=$2 duration=$3 warmup=$4
+  export MDLOAD_RUN_DIR="$campaign/$MDLOAD_TRANSPORT-$label"
+  MDLOAD_RATE=$rate MDLOAD_SECONDS=$duration MDLOAD_WARMUP=$warmup "$dir/run.sh" > "$MDLOAD_RUN_DIR.log" 2>&1
+  if [[ -e "$MDLOAD_RUN_DIR/abort.txt" ]]; then
+    if [[ $(cat "$MDLOAD_RUN_DIR/abort.txt") == disk_below_10GiB ]]; then exit 1; fi
+  fi
+  jq -r '.verdict' "$MDLOAD_RUN_DIR/plateau.json"
+}
+ramp() {
+  local label=$1 start=$2
+  last_pass=0; first_fail=0
+  for rate in 100 250 500 1000 2000 4000 8000 16000 32000; do
+    if (( rate<start )); then continue; fi
+    verdict=$(run_plateau "$label-ramp-$rate" "$rate" 120 30)
+    if [[ $verdict == INVALID ]]; then
+      # Give a saturated source a second core; target CPU assignment is unchanged.
+      export MDLOAD_SOURCE_CPUS=2 MDLOAD_SOURCE_CPUSET=6-7
+      verdict=$(run_plateau "$label-ramp-$rate-source-repeat" "$rate" 120 30)
+    fi
+    if [[ $verdict == PASS ]]; then last_pass=$rate; else first_fail=$rate; break; fi
+  done
+}
+confirm() {
+  local label=$1
+  if (( last_pass==0 )); then return 1; fi
+  while (( first_fail>0 && (first_fail-last_pass)*100>last_pass*10 )); do
+    rate=$(((last_pass+first_fail)/2))
+    verdict=$(run_plateau "$label-bisect-$rate" "$rate" 120 30)
+    if [[ $verdict == PASS ]]; then last_pass=$rate; else first_fail=$rate; fi
+  done
+  while true; do
+    good=true
+    for repeat in 1 2 3; do
+      verdict=$(run_plateau "$label-confirm-$last_pass-$repeat" "$last_pass" 300 0)
+      if [[ $verdict != PASS ]]; then good=false; break; fi
+    done
+    if [[ $good == true ]]; then break; fi
+    last_pass=$((last_pass*90/100))
+    if (( last_pass<1 )); then return 1; fi
+  done
+  printf '%s %s %s %s\n' "$MDLOAD_TRANSPORT" "$label" "$last_pass" "$first_fail" >> "$campaign/limits.txt"
+}
+# Unmodified origin/main is built separately and selected here for the mandatory overhead baseline.
+: "${MDLOAD_BASELINE_IMAGE:?build the unmodified origin/main image first}"
+for MDLOAD_TRANSPORT in postgres kafka; do
+  export MDLOAD_TRANSPORT MDLOAD_HOT=false
+  export MDLOAD_SERVICE_IMAGE="$MDLOAD_BASELINE_IMAGE" MDLOAD_BASELINE=true
+  run_plateau baseline-correctness 50 60 0 > /dev/null
+  # Baseline images have no new cursor metrics. Database-only classification is explicit in reports.
+  ramp baseline 100
+  baseline_pass=$last_pass
+  export MDLOAD_SERVICE_IMAGE=indus-mdload-market-data:local MDLOAD_BASELINE=false
+  for MDLOAD_HOT in false true; do
+    export MDLOAD_HOT
+    correctness=$(run_plateau "correctness-$MDLOAD_HOT" 50 60 0)
+    if [[ $correctness != PASS ]]; then echo 'Correctness did not pass; campaign stopped' >&2; exit 1; fi
+    ramp "$MDLOAD_HOT" 100
+    confirm "$MDLOAD_HOT"
+    confirmed=$last_pass
+    MDLOAD_SECONDS=1800 run_plateau "soak-$MDLOAD_HOT" "$((confirmed*70/100))" 1800 0 > /dev/null
+  done
+  export MDLOAD_HOT=false
+  MDLOAD_PROFILE=unconstrained ramp unconstrained 100
+  MDLOAD_LATENCY_MS=1 ramp latency-1ms 100
+  MDLOAD_FRAME_MAX=1 ramp frame-1 100
+  MDLOAD_FRAME_MAX=50 ramp frame-50 100
+  MDLOAD_HISTORICAL=true MDLOAD_BAR_PERCENT=50 ramp historical-bars 100
+  for fault in F1 F2 F3 F4 F5 F6 F7 F8 F9; do
+    if [[ $fault == F6 && $MDLOAD_TRANSPORT != kafka ]]; then continue; fi
+    MDLOAD_FAULT=$fault run_plateau "$fault" "$((confirmed/2))" 100 0 > /dev/null
+  done
+done

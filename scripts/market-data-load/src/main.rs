@@ -1,0 +1,21 @@
+mod measure;
+mod source;
+use mdload::Result;
+use std::path::PathBuf;
+#[tokio::main]
+async fn main() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    let command = args.next().unwrap_or_default();
+    let out = PathBuf::from(std::env::var("MDLOAD_OUT").unwrap_or_else(|_| "/runs/current".into()));
+    let base = std::env::var("MDLOAD_TARGET").unwrap_or_else(|_| "http://market-data:8081".into());
+    match command.as_str() {
+        "source"=>source::run(out).await?,
+        "observer"=>measure::observer(out,base).await?,
+        "collect"=>measure::collect(out,base,std::env::var("DATABASE_URL")?).await?,
+        "reconcile"=> { measure::reconcile(&out,&std::env::var("DATABASE_URL")?).await?; },
+        "report"=>measure::report(&out)?,
+        "symbols"=>println!("{}",mdload::Plan::default().symbols().join(",")),
+        _=>return Err("usage: mdload source|observer|collect|reconcile|report|symbols; configure through MDLOAD_OUT, MDLOAD_TARGET, DATABASE_URL; POST a Plan to source /stage".into()),
+    }
+    Ok(())
+}
