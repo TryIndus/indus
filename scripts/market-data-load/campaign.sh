@@ -11,11 +11,18 @@ run_plateau() {
   if [[ -e "$MDLOAD_RUN_DIR/abort.txt" ]]; then
     if [[ $(cat "$MDLOAD_RUN_DIR/abort.txt") == disk_below_10GiB ]]; then exit 1; fi
   fi
+  if [[ -z ${MDLOAD_FAULT:-} ]] && ! jq -e '.missing==0 and .unexpected==0 and .field_mismatches==0' "$MDLOAD_RUN_DIR/reconcile.json" >/dev/null; then
+    echo "Reconciliation discrepancy: $MDLOAD_RUN_DIR" >&2; exit 1
+  fi
+  if [[ -f "$MDLOAD_RUN_DIR/host-noisy" ]]; then
+    export MDLOAD_RUN_DIR="$MDLOAD_RUN_DIR-noise-repeat"
+    MDLOAD_RATE=$rate MDLOAD_SECONDS=$duration MDLOAD_WARMUP=$warmup "$dir/run.sh" > "$MDLOAD_RUN_DIR.log" 2>&1
+  fi
   jq -r '.verdict' "$MDLOAD_RUN_DIR/plateau.json"
 }
 ramp() {
   local label=$1 start=$2
-  last_pass=0; first_fail=0
+  last_pass=50; first_fail=0
   for rate in 100 250 500 1000 2000 4000 8000 16000 32000; do
     if (( rate<start )); then continue; fi
     verdict=$(run_plateau "$label-ramp-$rate" "$rate" 120 30)
@@ -23,6 +30,10 @@ ramp() {
       # Give a saturated source a second core; target CPU assignment is unchanged.
       export MDLOAD_SOURCE_CPUS=2 MDLOAD_SOURCE_CPUSET=6-7
       verdict=$(run_plateau "$label-ramp-$rate-source-repeat" "$rate" 120 30)
+    fi
+    if [[ $verdict == INVALID ]]; then
+      printf '%s %s %s generator-limited\n' "$MDLOAD_TRANSPORT" "$label" "$rate" >> "$campaign/generator-limits.txt"
+      break
     fi
     if [[ $verdict == PASS ]]; then last_pass=$rate; else first_fail=$rate; break; fi
   done
@@ -55,15 +66,24 @@ for MDLOAD_TRANSPORT in postgres kafka; do
   run_plateau baseline-correctness 50 60 0 > /dev/null
   # Baseline images have no new cursor metrics. Database-only classification is explicit in reports.
   ramp baseline 100
-  baseline_pass=$last_pass
+  printf '%s baseline %s %s\n' "$MDLOAD_TRANSPORT" "$last_pass" "$first_fail" >> "$campaign/limits.txt"
   export MDLOAD_SERVICE_IMAGE=indus-mdload-market-data:local MDLOAD_BASELINE=false
+  # A separate observer challenge is not included in capacity comparisons.
+  MDLOAD_SLOW_OBSERVER=true MDLOAD_SYMBOL_COUNT=2 MDLOAD_SYMBOLS=AAPL,BTC/USD MDLOAD_HOT=true run_plateau observer-challenge 1000 60 0 > /dev/null
+  if ! jq -e '.slow_consumer_gap==true' "$campaign/$MDLOAD_TRANSPORT-observer-challenge/slow-observer.json" >/dev/null; then
+    echo "Slow-observer challenge needs investigation" >&2; exit 1
+  fi
+  uniform_confirmed=100
   for MDLOAD_HOT in false true; do
     export MDLOAD_HOT
     correctness=$(run_plateau "correctness-$MDLOAD_HOT" 50 60 0)
     if [[ $correctness != PASS ]]; then echo 'Correctness did not pass; campaign stopped' >&2; exit 1; fi
-    ramp "$MDLOAD_HOT" 100
+    start=100
+    if [[ $MDLOAD_HOT == true ]]; then start=$((uniform_confirmed/2)); fi
+    ramp "$MDLOAD_HOT" "$start"
     confirm "$MDLOAD_HOT"
     confirmed=$last_pass
+    if [[ $MDLOAD_HOT == false ]]; then uniform_confirmed=$confirmed; fi
     MDLOAD_SECONDS=1800 run_plateau "soak-$MDLOAD_HOT" "$((confirmed*70/100))" 1800 0 > /dev/null
   done
   export MDLOAD_HOT=false

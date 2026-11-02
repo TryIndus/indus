@@ -196,6 +196,7 @@ async fn connection(s: S, mut socket: WebSocket) {
                     }
                 }
                 let text=serde_json::to_string(&wire_events).unwrap();
+                let payload_bytes=text.len();
                 if sink.send(Message::Text(text.into())).await.is_err() { queued.fetch_sub(count,Ordering::Relaxed); break; }
                 let sequences:Vec<u64>=frame.events.iter().map(|v|v["i"].as_u64().unwrap()).collect();
                 let result=(|| -> Result<()> {
@@ -203,7 +204,7 @@ async fn connection(s: S, mut socket: WebSocket) {
                     let ledger=guard.as_mut().ok_or("source ledger absent")?;
                     for seq in &sequences { ledger.sent(*seq,at)?; }
                     // Each frame is a sent range ledger; non-contiguous symbol routing is explicit.
-                    append(&s.out.join("frames.jsonl"),&json!({"connection":id,"sequences":sequences,"at_ns":at,"lateness_ms":lateness_ms,"count":count}))?; Ok(())
+                    append(&s.out.join("frames.jsonl"),&json!({"connection":id,"sequences":sequences,"at_ns":at,"lateness_ms":lateness_ms,"count":count,"payload_bytes":payload_bytes}))?; Ok(())
                 })();
                 if let Err(e)=result { eprintln!("ledger write failed: {e}"); s.stop.store(true,Ordering::Relaxed); break; }
                 s.sent.fetch_add(count,Ordering::Relaxed); queued.fetch_sub(count,Ordering::Relaxed);

@@ -34,6 +34,10 @@ async fn reconciles_real_durable_rows_and_detects_corruption() {
         let event = normalized(&generator.event(seq)).unwrap();
         ledger.sent(seq, mdload::now_ns()).unwrap();
         store.persist_direct(&event).await.unwrap();
+        assert_eq!(
+            store.persist_direct(&event).await.unwrap(),
+            indus_market_data::persistence::PersistOutcome::Duplicate
+        );
     }
     let result = measure::reconcile(&out, &url).await.unwrap();
     assert_eq!(result["matched"], 100);
@@ -53,6 +57,13 @@ async fn reconciles_real_durable_rows_and_detects_corruption() {
         .unwrap();
     let result = measure::reconcile(&out, &url).await.unwrap();
     assert_eq!(result["field_mismatches"], 1);
+    let extra = normalized(&generator.event(101)).unwrap();
+    store.persist_direct(&extra).await.unwrap();
+    let result = measure::reconcile(&out, &url).await.unwrap();
+    assert_eq!(result["unexpected"], 1);
+    sqlx::query("DELETE FROM market_data.consumed_events WHERE event_id IN (SELECT event_id FROM market_data.quotes WHERE provider_sequence=1 UNION ALL SELECT event_id FROM market_data.bars WHERE provider_sequence=1)").execute(&pool).await.unwrap();
+    let result = measure::reconcile(&out, &url).await.unwrap();
+    assert_eq!(result["missing"], 1);
     pool.close().await;
     drop(store);
     sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))

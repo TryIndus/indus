@@ -19,8 +19,9 @@ pub fn now_ns() -> u64 {
 }
 pub fn append(path: &Path, value: &impl Serialize) -> Result<()> {
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    serde_json::to_writer(&mut file, value)?;
-    writeln!(file)?;
+    let mut bytes = serde_json::to_vec(value)?;
+    bytes.push(b'\n');
+    file.write_all(&bytes)?;
     Ok(())
 }
 pub fn save(path: &Path, value: &impl Serialize) -> Result<()> {
@@ -240,7 +241,7 @@ pub fn slope(points: &[(f64, f64)]) -> f64 {
     points.iter().map(|(x, y)| (x - mx) * (y - my)).sum::<f64>()
         / points.iter().map(|(x, _)| (x - mx).powi(2)).sum::<f64>()
 }
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Plateau {
     pub sent_fraction: f64,
     pub unsent: u64,
@@ -336,6 +337,66 @@ mod tests {
         assert_eq!(p.verdict(100), "INVALID");
         assert_eq!(slope(&[(0., 0.), (1., 2.), (2., 4.)]), 2.);
     }
+    #[test]
+    fn every_plateau_threshold_fails_closed() {
+        let pass = Plateau {
+            sent_fraction: 1.,
+            durable_fraction: 1.,
+            lag_ok: true,
+            resource_ok: true,
+            exact: true,
+            ..Plateau::default()
+        };
+        let failures: [fn(&mut Plateau); 10] = [
+            |p| p.sent_fraction = 0.979,
+            |p| p.unsent = 1,
+            |p| p.lateness_p99_ms = 50.,
+            |p| p.durable_fraction = 0.979,
+            |p| p.backlog_slope = 1.,
+            |p| p.insert_p99_ms = 1000.,
+            |p| p.lag_ok = false,
+            |p| p.resource_ok = false,
+            |p| p.exact = false,
+            |p| p.telemetry_gap_seconds = 5.001,
+        ];
+        for fail in failures {
+            let mut sample = pass.clone();
+            fail(&mut sample);
+            assert_eq!(sample.verdict(100), "FAIL");
+        }
+        let mut sample = pass;
+        sample.backlog_slope = f64::NAN;
+        assert_eq!(sample.verdict(100), "FAIL");
+    }
+
+    #[test]
+    fn concurrent_jsonl_records_do_not_interleave() {
+        let path = std::env::temp_dir().join(format!("mdload-append-{}", std::process::id()));
+        let handles: Vec<_> = (0..4)
+            .map(|thread| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for index in 0..1000 {
+                        append(
+                            &path,
+                            &json!({"thread":thread,"index":index,"padding":"x".repeat(256)}),
+                        )
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 4000);
+        for line in text.lines() {
+            serde_json::from_str::<Value>(line).unwrap();
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn ledger_preserves_sent_unsent_and_enforces_cap() {
         let path = std::env::temp_dir().join(format!("mdload-ledger-{}", std::process::id()));

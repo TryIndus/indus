@@ -10,7 +10,9 @@ async fn main() -> Result<()> {
     let base = std::env::var("MDLOAD_TARGET").unwrap_or_else(|_| "http://market-data:8081".into());
     match command.as_str() {
         "source"=>source::run(out).await?,
+        "slow-observer"=>measure::slow_observer(&out,&base).await?,
         "observer"=>measure::observer(out,base).await?,
+        "clock"=>measure::clock(&out,&std::env::var("DATABASE_URL")?).await?,
         "collect"=>measure::collect(out,base,std::env::var("DATABASE_URL")?).await?,
         "reconcile"=> { measure::reconcile(&out,&std::env::var("DATABASE_URL")?).await?; },
         "report"=>measure::report(&out)?,

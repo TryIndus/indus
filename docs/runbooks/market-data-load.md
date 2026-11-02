@@ -70,6 +70,11 @@ core 6. With fewer than seven CPUs affinity is omitted and recorded. An
 `unconstrained` comparison removes CPU/memory limits; affinity remains separate.
 These limits cannot reproduce burst credits, EBS, RDS I/O or network behavior.
 
+For the observer challenge only, set `MDLOAD_SLOW_OBSERVER=true`,
+`MDLOAD_SYMBOL_COUNT=2`, `MDLOAD_SYMBOLS=AAPL,BTC/USD`, and a sufficient hot-symbol
+rate to fill socket buffers during its 30-second read pause. Keep this challenge
+separate from capacity plateaus. It saves an explicit slow-consumer gap result.
+
 Other variables: `MDLOAD_HOT=true`, `MDLOAD_FRAME_MAX=1` or `50`,
 `MDLOAD_HISTORICAL=true`, `MDLOAD_BAR_PERCENT=50`, `MDLOAD_LATENCY_MS=1`,
 `MDLOAD_WARMUP=30`, `MDLOAD_PROFILE=unconstrained`, and `MDLOAD_FAULT=F1`…`F9`.
@@ -150,6 +155,10 @@ and stop with the exact blocker and completed verification.
 - Low-disk local builds may reuse the pinned build stage and dependency cache when
   compiling unmodified baseline sources; compiler, Cargo.lock and release settings
   stay identical. Remove only run-owned disposable build volumes when needed.
+
+- The handoff's literal local HS256 secret is shorter than the service's 32-byte
+  minimum. Use `indus-mdload-disposable-secret-32bytes` in the source stack and
+  observer; retain the authentication boundary unchanged.
 
 ## Phase 7 — prepared, not executed
 

@@ -47,7 +47,7 @@ services:
       ALPACA_SECRET_KEY: synthetic-secret
       ALPACA_STOCK_WS_URL: ws://source:8090/stocks
       ALPACA_CRYPTO_WS_URL: ws://source:8090/crypto
-      MARKET_JWT_HS256_SECRET: indus-mdload-disposable-secret
+      MARKET_JWT_HS256_SECRET: indus-mdload-disposable-secret-32bytes
       MARKET_JWT_ISSUER: http://mdload.local
       MARKET_JWT_AUDIENCE: mdload
       KAFKA_BOOTSTRAP_SERVERS: redpanda:9092

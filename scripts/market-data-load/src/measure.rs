@@ -22,7 +22,7 @@ pub async fn observer(out: PathBuf, base: String) -> Result<()> {
             let mut last=String::new();
             loop {
                 let token=jsonwebtoken::encode(&jsonwebtoken::Header::default(), &json!({"sub":"mdload-observer","iss":"http://mdload.local","aud":"mdload","exp":chrono::Utc::now().timestamp()+86400}),
-                    &jsonwebtoken::EncodingKey::from_secret(b"indus-mdload-disposable-secret"))?;
+                    &jsonwebtoken::EncodingKey::from_secret(b"indus-mdload-disposable-secret-32bytes"))?;
                 let mut request=client.get(format!("{base}/v1/streams/{}",symbol.replace('/',"%2F"))).bearer_auth(token);
                 if !last.is_empty() { request=request.header("Last-Event-ID",&last); }
                 append(&out.join("observer.jsonl"),&json!({"at_ns":now_ns(),"kind":"connect","symbol":symbol,"last_event_id":last}))?;
@@ -133,6 +133,8 @@ pub async fn reconcile(out: &Path, db: &str) -> Result<Value> {
     let pool = PgPool::connect(db).await?;
     let mut generator = Generator::new(plan.clone());
     let mut expected = Vec::new();
+    let mut bar_count = 0u64;
+    let mut quote_count = 0u64;
     let mut missing = 0u64;
     let mut matched = 0u64;
     let mut mismatches = 0u64;
@@ -153,7 +155,13 @@ pub async fn reconcile(out: &Path, db: &str) -> Result<Value> {
         let seq = index as u64 + 1;
         let value = generator.event(seq);
         if *at != 0 {
-            expected.push((seq, *at, mdload::normalized(&value)?));
+            let event = mdload::normalized(&value)?;
+            if matches!(event, indus_market_data::event::NormalizedEvent::Bar(_)) {
+                bar_count += 1;
+            } else {
+                quote_count += 1;
+            }
+            expected.push((seq, *at, event));
         }
         if expected.len() >= 1000 || index + 1 == times.len() {
             let ids: Vec<Uuid> = expected
@@ -220,7 +228,7 @@ pub async fn reconcile(out: &Path, db: &str) -> Result<Value> {
         mismatches += market_total.abs_diff(total);
     }
     let timeline:Vec<Value>=(0..=plan.seconds+120).map(|second|json!({"second":second,"sent":sends_by_second.get(&second).copied().unwrap_or(0),"inserted":inserts_by_second.get(&second).copied().unwrap_or(0)})).collect();
-    let value = json!({"at_ns":now_ns(),"sent":times.iter().filter(|t|**t!=0).count(),"matched":matched,"missing":missing,"unexpected":unexpected,"field_mismatches":mismatches,"ingest_to_insert_ms":percentiles(insert_ms),"hold_insert_ms":percentiles(hold_ms),"ingest_to_fanout_ms":percentiles(fanout_ms),"timeline":timeline});
+    let value = json!({"at_ns":now_ns(),"bars":bar_count,"quotes":quote_count,"sent":times.iter().filter(|t|**t!=0).count(),"matched":matched,"missing":missing,"unexpected":unexpected,"field_mismatches":mismatches,"ingest_to_insert_ms":percentiles(insert_ms),"hold_insert_ms":percentiles(hold_ms),"ingest_to_fanout_ms":percentiles(fanout_ms),"timeline":timeline});
     save(&out.join("reconcile.json"), &value)?;
     Ok(value)
 }
@@ -305,12 +313,34 @@ pub fn report(out: &Path) -> Result<()> {
     let plan: Plan = serde_json::from_slice(&std::fs::read(out.join("plan.json"))?)?;
     let r: Value = serde_json::from_slice(&std::fs::read(out.join("reconcile.json"))?)?;
     let frames = read_jsonl(&out.join("frames.jsonl"))?;
-    let late = percentiles(
-        frames
-            .iter()
-            .filter_map(|f| f["lateness_ms"].as_f64())
-            .collect(),
-    );
+    let mut lateness = Vec::new();
+    let mut frame_sizes = Vec::new();
+    let mut payload_sizes = Vec::new();
+    for frame in &frames {
+        let at = frame["at_ns"].as_u64().ok_or("frame timestamp absent")?;
+        let second = at.saturating_sub(plan.epoch_ns) / 1_000_000_000;
+        if second < plan.warmup || second >= plan.seconds {
+            continue;
+        }
+        let count = frame["count"].as_u64().unwrap_or(0);
+        frame_sizes.push(count as f64);
+        if let Some(bytes) = frame["payload_bytes"].as_u64() {
+            payload_sizes.push(bytes as f64);
+        }
+        for seq in frame["sequences"]
+            .as_array()
+            .ok_or("frame sequences absent")?
+        {
+            let due =
+                plan.epoch_ns + seq.as_u64().ok_or("invalid sequence")? * 1_000_000_000 / plan.rate;
+            lateness.push((at as f64 - due as f64) / 1_000_000.);
+        }
+    }
+    let late = percentiles(lateness);
+    save(
+        &out.join("source-summary.json"),
+        &json!({"lateness_ms":late,"frame_events":percentiles(frame_sizes),"frame_bytes":percentiles(payload_sizes)}),
+    )?;
     let mut points = Vec::new();
     let mut sent = 0u64;
     let mut inserted = 0u64;
@@ -437,6 +467,9 @@ fn resource_evidence(out: &Path, plan: &Plan) -> Result<Value> {
     let metrics = read_jsonl(&out.join("metrics.jsonl"))?;
     let mut max_gap = if metrics.len() < 2 { 1e9 } else { 0f64 };
     let mut previous = None;
+    let mut queue_max = 0f64;
+    let mut publish_hist = Value::Null;
+    let mut consume_hist = Value::Null;
     let mut publish_sum = 0f64;
     let mut publish_count = 0f64;
     for sample in &metrics {
@@ -447,6 +480,9 @@ fn resource_evidence(out: &Path, plan: &Plan) -> Result<Value> {
             previous = Some(at);
         }
         if let Some(text) = sample["text"].as_str() {
+            queue_max = queue_max.max(metric(text, "market_ingest_queue_depth").unwrap_or(0.));
+            publish_hist = histogram_summary(text, "market_publish_duration_seconds");
+            consume_hist = histogram_summary(text, "market_consume_persist_duration_seconds");
             publish_sum =
                 metric(text, "market_publish_duration_seconds_sum").unwrap_or(publish_sum);
             publish_count =
@@ -506,6 +542,108 @@ fn resource_evidence(out: &Path, plan: &Plan) -> Result<Value> {
     Ok(
         json!({"resource_ok":stats_count>0 && !restarts && memory_max<80.,"memory_percent_max":memory_max,"source_cpu_percent_max":source_cpu_max,"target_cpu_percent_max":target_cpu_max,
         "generator_saturated":source_cpu_max>85.,"telemetry_gap_seconds":max_gap,"lag_ok":lag_ok,"journal_lag_seconds":lag_p,"kafka_lag_slope":kafka_slope,
-        "publish_duration_seconds_sum":publish_sum,"publish_attempts":publish_count}),
+        "publish_duration_seconds_sum":publish_sum,"publish_attempts":publish_count,"publish_histogram":publish_hist,"consume_persist_histogram":consume_hist,"ingest_queue_depth_max_sampled":queue_max}),
     )
+}
+
+pub async fn clock(out: &Path, db: &str) -> Result<()> {
+    let before = now_ns();
+    let probe: Value = reqwest::get("http://source:8090/status")
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let received = now_ns();
+    let source = probe["at_ns"]
+        .as_u64()
+        .ok_or("source probe timestamp absent")?;
+    let pool = PgPool::connect(db).await?;
+    let database:i64=sqlx::query_scalar("SELECT (extract(epoch FROM clock_timestamp())*1000000000)::bigint FROM (SELECT $1::bigint source_probe_ns) probe")
+        .bind(source as i64).fetch_one(&pool).await?;
+    save(
+        &out.join("clock.json"),
+        &json!({"source_probe_ns":source,"observer_before_ns":before,"observer_received_ns":received,"database_read_ns":database,"observer_after_ns":now_ns(),"interpretation":"same Docker kernel clock; offsets include network and scheduling delay, bounded by the recorded request windows"}),
+    )?;
+    Ok(())
+}
+
+pub async fn slow_observer(out: &Path, base: &str) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let url = reqwest::Url::parse(base)?;
+    if url.scheme() != "http" {
+        return Err("slow observer is local HTTP only".into());
+    }
+    let mut socket = tokio::net::TcpStream::connect((
+        url.host_str().ok_or("target host absent")?,
+        url.port().unwrap_or(80),
+    ))
+    .await?;
+    socket2::SockRef::from(&socket).set_recv_buffer_size(1024)?;
+    let token = jsonwebtoken::encode(
+        &jsonwebtoken::Header::default(),
+        &json!({"sub":"mdload-slow-observer","iss":"http://mdload.local","aud":"mdload","exp":chrono::Utc::now().timestamp()+600}),
+        &jsonwebtoken::EncodingKey::from_secret(b"indus-mdload-disposable-secret-32bytes"),
+    )?;
+    socket.write_all(format!("GET /v1/streams/AAPL HTTP/1.1\r\nHost: market-data\r\nAuthorization: Bearer {token}\r\n\r\n").as_bytes()).await?;
+    let mut header = Vec::new();
+    while !header.ends_with(b"\r\n\r\n") && header.len() < 16384 {
+        header.push(socket.read_u8().await?);
+    }
+    if !String::from_utf8_lossy(&header).contains("200 OK") {
+        return Err("slow observer authentication failed".into());
+    }
+    save(
+        &out.join("slow-observer-start.json"),
+        &json!({"at_ns":now_ns(),"pause_seconds":30,"receive_buffer_bytes":1024}),
+    )?;
+    time::sleep(Duration::from_secs(30)).await;
+    let deadline = time::Instant::now() + Duration::from_secs(60);
+    let mut data = Vec::new();
+    let mut buffer = [0; 16384];
+    while time::Instant::now() < deadline {
+        let count = match time::timeout_at(deadline, socket.read(&mut buffer)).await {
+            Ok(result) => result?,
+            Err(_) => break,
+        };
+        if count == 0 {
+            break;
+        }
+        data.extend_from_slice(&buffer[..count]);
+        if String::from_utf8_lossy(&data).contains("slow_consumer") {
+            save(
+                &out.join("slow-observer.json"),
+                &json!({"at_ns":now_ns(),"slow_consumer_gap":true,"received_bytes":data.len()}),
+            )?;
+            return Ok(());
+        }
+        if data.len() > 16 * 1024 * 1024 {
+            return Err("slow observer capture cap exceeded".into());
+        }
+    }
+    save(
+        &out.join("slow-observer.json"),
+        &json!({"at_ns":now_ns(),"slow_consumer_gap":false,"received_bytes":data.len()}),
+    )?;
+    Err("no slow-consumer gap observed within the challenge window".into())
+}
+
+fn histogram_summary(text: &str, name: &str) -> Value {
+    let count = metric(text, &format!("{name}_count")).unwrap_or(0.);
+    let mut buckets = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix(&format!("{name}_bucket{{le=\""))
+            && let Some((bound, n)) = rest.split_once("\"} ")
+            && let (Ok(bound), Ok(n)) = (bound.parse::<f64>(), n.parse::<f64>())
+        {
+            buckets.push((bound, n));
+        }
+    }
+    buckets.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let bound = |fraction: f64| {
+        buckets
+            .iter()
+            .find(|(_, n)| count > 0. && *n >= count * fraction)
+            .and_then(|(b, _)| if b.is_finite() { Some(*b) } else { None })
+    };
+    json!({"count":count,"p50_upper_seconds":bound(0.5),"p95_upper_seconds":bound(0.95),"p99_upper_seconds":bound(0.99),"max_upper_seconds":bound(1.),"note":"histogram bucket upper bounds; null means no samples or unbounded"})
 }

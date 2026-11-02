@@ -59,13 +59,17 @@ for attempt in $(seq 1 90); do
 done
 curl -fsS http://127.0.0.1:28081/health/ready > "$MDLOAD_RUN_DIR/ready.json"
 "${compose[@]}" up -d observer collector
+if [[ ${MDLOAD_SLOW_OBSERVER:-false} == true ]]; then
+  "${compose[@]}" run -d --rm --name indus-mdload-slow-observer mdload slow-observer
+fi
 # Probe the three processes' shared wall clock; RTT bounds interpretation of skew.
+"${compose[@]}" exec -T observer entrypoint clock
 probe_start=$(date +%s)
 curl -fsS http://127.0.0.1:28090/status > "$MDLOAD_RUN_DIR/clock-source.json"
 "${compose[@]}" exec -T postgres psql -U mdload -d mdload -Atc 'SELECT extract(epoch FROM clock_timestamp())' > "$MDLOAD_RUN_DIR/clock-postgres.txt"
 printf '%s %s\n' "$probe_start" "$(date +%s)" > "$MDLOAD_RUN_DIR/clock-host.txt"
 rate=${MDLOAD_RATE:-50}; seconds=${MDLOAD_SECONDS:-60}; warmup=${MDLOAD_WARMUP:-0}
-jq -n --argjson rate "$rate" --argjson seconds "$seconds" --argjson warmup "$warmup" --argjson hot "${MDLOAD_HOT:-false}" --argjson historical "${MDLOAD_HISTORICAL:-false}" --argjson frame_max "${MDLOAD_FRAME_MAX:-10}" --argjson bar_percent "${MDLOAD_BAR_PERCENT:-5}" --arg fault "${MDLOAD_FAULT:-}" '{rate:$rate,seconds:$seconds,warmup:$warmup,hot:$hot,historical:$historical,frame_max:$frame_max,bar_percent:$bar_percent,fault:$fault}' > "$MDLOAD_RUN_DIR/request.json"
+jq -n --argjson rate "$rate" --argjson seconds "$seconds" --argjson warmup "$warmup" --argjson hot "${MDLOAD_HOT:-false}" --argjson historical "${MDLOAD_HISTORICAL:-false}" --argjson frame_max "${MDLOAD_FRAME_MAX:-10}" --argjson symbols "${MDLOAD_SYMBOL_COUNT:-200}" --argjson bar_percent "${MDLOAD_BAR_PERCENT:-5}" --arg fault "${MDLOAD_FAULT:-}" '{symbols:$symbols,rate:$rate,seconds:$seconds,warmup:$warmup,hot:$hot,historical:$historical,frame_max:$frame_max,bar_percent:$bar_percent,fault:$fault}' > "$MDLOAD_RUN_DIR/request.json"
 if [[ ${MDLOAD_LATENCY_MS:-0} != 0 ]]; then
  curl -fsS -X POST http://127.0.0.1:28474/proxies/database/toxics -H 'Content-Type: application/json' -d "{\"name\":\"baseline-latency\",\"type\":\"latency\",\"stream\":\"downstream\",\"attributes\":{\"latency\":$MDLOAD_LATENCY_MS}}" > "$MDLOAD_RUN_DIR/latency.json"
 fi
