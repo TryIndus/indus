@@ -95,7 +95,7 @@ if [[ -n $fault ]]; then
     date -u +%FT%TZ > "$MDLOAD_RUN_DIR/fault-end.txt"
   ) > "$MDLOAD_RUN_DIR/fault.log" 2>&1 & fault_pid=$!
 fi
-while (( SECONDS-started < seconds )); do
+while (( SECONDS-started < seconds+30 )); do
   sample=$(date -u +%Y%m%dT%H%M%SZ)
   "${compose[@]}" ps --format json > "$MDLOAD_RUN_DIR/containers-$sample.json"
   docker stats --no-stream --format '{{json .}}' $("${compose[@]}" ps -q) > "$MDLOAD_RUN_DIR/stats-$sample.jsonl"
@@ -131,8 +131,13 @@ while (( SECONDS-started < seconds )); do
   else high_load_since=0; fi
   if awk "BEGIN {exit !($load > 4)}"; then touch "$MDLOAD_RUN_DIR/host-noisy"; fi
   if [[ -n $reason ]]; then printf '%s\n' "$reason" > "$MDLOAD_RUN_DIR/abort.txt"; break; fi
+  # The source's monotonic scheduler owns completion. Shell SECONDS is rounded.
+  if jq -e '.running==false' "$MDLOAD_RUN_DIR/status.json" >/dev/null; then break; fi
   sleep 2
 done
+if jq -e '.running==true' "$MDLOAD_RUN_DIR/status.json" >/dev/null && [[ ! -e "$MDLOAD_RUN_DIR/abort.txt" ]]; then
+  printf '%s\n' source_completion_timeout > "$MDLOAD_RUN_DIR/abort.txt"
+fi
 curl -fsS -X POST http://127.0.0.1:28090/stop > "$MDLOAD_RUN_DIR/stopped.json"
 if [[ -n $fault_pid ]]; then wait "$fault_pid"; fi
 if [[ $fault == F9 && -f "$MDLOAD_RUN_DIR/abort.txt" ]]; then

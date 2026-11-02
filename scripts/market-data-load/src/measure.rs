@@ -380,10 +380,23 @@ pub fn report(out: &Path) -> Result<()> {
         telemetry_gap_seconds: evidence["telemetry_gap_seconds"].as_f64().unwrap_or(1e9),
         generator_saturated: evidence["generator_saturated"] == true,
     };
-    let verdict = p.verdict(plan.rate);
+    let stopped: Value = std::fs::read(out.join("source-stop.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(json!({}));
+    let truncated = stopped["scheduled"]
+        .as_u64()
+        .is_some_and(|n| n < plan.rate * plan.seconds)
+        && !out.join("abort.txt").exists()
+        && plan.fault.is_empty();
+    let verdict = if truncated {
+        "INVALID"
+    } else {
+        p.verdict(plan.rate)
+    };
     save(
         &out.join("plateau.json"),
-        &json!({"verdict":verdict,"rules":p}),
+        &json!({"verdict":verdict,"rules":p,"unexpectedly_truncated_schedule":truncated}),
     )?;
     let text = format!(
         "# Local market-data run\n\nLaptop, shared. Rate: {} events/s; {} s; warm-up {} s; {} symbols; distribution {}; bars {}; frame max {}.\n\nVerdict: **{}**. Missing resource or lag evidence fails closed.\n\n| Metric | Result |\n| --- | --- |\n| Sent / scheduled | {} / {} |\n| Durable matches | {} |\n| Missing / unexpected / field mismatches | {} / {} / {} |\n| Hold durable fraction | {:.4} |\n| Backlog slope (events/s) | {:.3} |\n| Source lateness p99 (ms) | {:.3} |\n\nLatency distributions (ms; p50 / p95 / p99 / max and count):\n\n```json\n{}\n```\n\nFull per-second durable backlog inputs are in `reconcile.json`; resource and lag evidence in `evidence.json`. Kafka acceptance, PostgreSQL insert and SSE delivery are separate measurements.\n",

@@ -150,6 +150,9 @@ and stop with the exact blocker and completed verification.
 - The source uses one central millisecond scheduler for both feeds. Sequence-indexed
   timestamps include zeros for unsent events, so failed socket writes cannot become
   expected durable events. Frame ledgers retain explicit sequences per connection.
+- Stage completion follows the source's monotonic scheduler. The shell's rounded
+  `SECONDS` clock is only a safety timeout; it must not cut off the last events.
+  A truncated normal schedule without an abort is invalid.
 - Realistic bars are capped by symbol/minute; exhausted bar opportunities become
   quotes. Report the achieved event mix rather than asserting 5% at high rates.
 - Low-disk local builds may reuse the pinned build stage and dependency cache when
