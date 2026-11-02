@@ -18,6 +18,7 @@ fi
 cpus=$(docker info --format '{{.NCPU}}')
 if (( cpus < 7 )); then export MDLOAD_SOURCE_CPUSET="" MDLOAD_TARGET_CPUSET=""; fi
 cleanup() {
+  if [[ -n ${sampler_pid:-} ]]; then kill "$sampler_pid" 2>/dev/null || true; wait "$sampler_pid" 2>/dev/null || true; fi
   if [[ -n ${fault_pid:-} ]]; then kill "$fault_pid" 2>/dev/null || true; fi
   curl -fsS -X POST http://127.0.0.1:28090/stop >/dev/null 2>&1 || true
   "${compose[@]}" logs --no-color > "$MDLOAD_RUN_DIR/containers.log" 2>&1 || true
@@ -32,7 +33,7 @@ free_kb=$(df -Pk "$root" | awk 'NR==2 {print $4}')
 if (( free_kb < 10485760 )); then echo 'Disk below 10 GiB; not starting' >&2; exit 1; fi
 # Noise gate: at most five minutes, then label the plateau noisy instead of claiming isolation.
 load_value() { uptime | awk -F'load averages?: ' '{print $2}' | awk '{gsub(",","",$1); print $1}'; }
-for attempt in $(seq 1 150); do
+for ((attempt=0; attempt<150; attempt++)); do
   load=$(load_value)
   if awk "BEGIN {exit !($load <= 4)}"; then break; fi
   sleep 2
@@ -45,7 +46,7 @@ git -C "$root" rev-parse HEAD > "$MDLOAD_RUN_DIR/commit.txt"
 "${compose[@]}" config --format json > "$MDLOAD_RUN_DIR/compose-resolved.json"
 docker image inspect indus-mdload:local "${MDLOAD_SERVICE_IMAGE:-indus-mdload-market-data:local}" > "$MDLOAD_RUN_DIR/images.json"
 "${compose[@]}" up -d --wait postgres toxiproxy source
-for attempt in $(seq 1 30); do
+for ((attempt=0; attempt<30; attempt++)); do
   if curl -fsS http://127.0.0.1:28474/version >/dev/null; then break; fi
   sleep 1
 done
@@ -55,7 +56,7 @@ if [[ $MDLOAD_TRANSPORT == kafka ]]; then
   "${compose[@]}" run --rm redpanda-init
 fi
 "${compose[@]}" up -d market-data
-for attempt in $(seq 1 90); do
+for ((attempt=0; attempt<90; attempt++)); do
   if curl -fsS http://127.0.0.1:28081/health/ready >/dev/null; then break; fi
   sleep 1
 done
@@ -76,7 +77,30 @@ if [[ ${MDLOAD_LATENCY_MS:-0} != 0 ]]; then
  curl -fsS -X POST http://127.0.0.1:28474/proxies/database/toxics -H 'Content-Type: application/json' -d "{\"name\":\"baseline-latency\",\"type\":\"latency\",\"stream\":\"downstream\",\"attributes\":{\"latency\":$MDLOAD_LATENCY_MS}}" > "$MDLOAD_RUN_DIR/latency.json"
 fi
 curl -fsS -X POST http://127.0.0.1:28090/stage -H 'Content-Type: application/json' --data-binary "@$MDLOAD_RUN_DIR/request.json" > "$MDLOAD_RUN_DIR/stage.json"
+# Keep the two-second host sampler independent of database safety checks.
+resource_ids=()
+while IFS= read -r container_id; do resource_ids+=("$container_id"); done < <("${compose[@]}" ps -q)
+target_id=$("${compose[@]}" ps -q market-data)
+resource_sampler() {
+  local next_tick=$SECONDS sample remaining
+  while true; do
+    next_tick=$((next_tick+2))
+    sample=$(date -u +%Y%m%dT%H%M%SZ)
+    docker stats --no-stream --format '{{json .}}' "${resource_ids[@]}" > "$MDLOAD_RUN_DIR/stats-$sample.jsonl.tmp"
+    mv "$MDLOAD_RUN_DIR/stats-$sample.jsonl.tmp" "$MDLOAD_RUN_DIR/stats-$sample.jsonl"
+    printf '%s\n' "$MDLOAD_RUN_DIR/stats-$sample.jsonl" > "$MDLOAD_RUN_DIR/latest-stats-path.tmp"
+    mv "$MDLOAD_RUN_DIR/latest-stats-path.tmp" "$MDLOAD_RUN_DIR/latest-stats-path"
+    docker inspect --format '{"State":{{json .State}},"RestartCount":{{.RestartCount}}}' "$target_id" > "$MDLOAD_RUN_DIR/state-$sample.jsonl"
+    uptime >> "$MDLOAD_RUN_DIR/host-load.txt"
+    df -Pk "$root" >> "$MDLOAD_RUN_DIR/host-disk.txt"
+    date +%s > "$MDLOAD_RUN_DIR/sampler-heartbeat.txt"
+    remaining=$((next_tick-SECONDS))
+    if (( remaining>0 )); then sleep "$remaining"; fi
+  done
+}
+resource_sampler > "$MDLOAD_RUN_DIR/sampler.log" 2>&1 & sampler_pid=$!
 started=$SECONDS; last_progress=$SECONDS; last_inserted=0; high_load_since=0; fault_pid=''
+next_safety_tick=$SECONDS
 fault=${MDLOAD_FAULT:-}
 if [[ -n $fault ]]; then
   (
@@ -96,23 +120,20 @@ if [[ -n $fault ]]; then
   ) > "$MDLOAD_RUN_DIR/fault.log" 2>&1 & fault_pid=$!
 fi
 while (( SECONDS-started < seconds+30 )); do
-  sample=$(date -u +%Y%m%dT%H%M%SZ)
-  "${compose[@]}" ps --format json > "$MDLOAD_RUN_DIR/containers-$sample.json"
-  docker stats --no-stream --format '{{json .}}' $("${compose[@]}" ps -q) > "$MDLOAD_RUN_DIR/stats-$sample.jsonl"
-  docker inspect --format '{"State":{{json .State}},"RestartCount":{{.RestartCount}}}' "$("${compose[@]}" ps -q market-data)" > "$MDLOAD_RUN_DIR/state-$sample.jsonl"
+  next_safety_tick=$((next_safety_tick+2))
   if [[ $MDLOAD_TRANSPORT == kafka ]]; then
     "${compose[@]}" exec -T redpanda rpk group describe indus-mdload-writer -s > "$MDLOAD_RUN_DIR/kafka-lag-$(date +%s).txt" 2>&1 || true
   fi
-  uptime >> "$MDLOAD_RUN_DIR/host-load.txt"
-  df -Pk "$root" >> "$MDLOAD_RUN_DIR/host-disk.txt"
   curl -fsS http://127.0.0.1:28090/status > "$MDLOAD_RUN_DIR/status.json" || true
   free_kb=$(df -Pk "$root" | awk 'NR==2 {print $4}')
   reason=''
   if (( free_kb < 10485760 )); then reason=disk_below_10GiB; fi
-  db_bytes=$("${compose[@]}" exec -T postgres psql -U mdload -d mdload -Atc 'SELECT pg_database_size(current_database())')
   volume_kb=$("${compose[@]}" exec -T postgres du -sk /var/lib/postgresql/data | awk '{print $1}')
   if (( volume_kb > 8388608 )); then reason=database_volume_above_8GiB; fi
-  max_mem=$(jq -s '[.[] | select(.Name | contains("market-data")) | .MemPerc | rtrimstr("%") | tonumber] | max // 0' "$MDLOAD_RUN_DIR/stats-$sample.jsonl")
+  latest_stats=''
+  if [[ -f "$MDLOAD_RUN_DIR/latest-stats-path" ]]; then latest_stats=$(cat "$MDLOAD_RUN_DIR/latest-stats-path"); fi
+  max_mem=0
+  if [[ -n $latest_stats ]]; then max_mem=$(jq -s '[.[] | select(.Name | contains("market-data")) | .MemPerc | rtrimstr("%") | tonumber] | max // 0' "$latest_stats"); fi
   if awk "BEGIN {exit !($max_mem > 90)}"; then reason=service_memory_above_90_percent; fi
   if [[ -f "$MDLOAD_RUN_DIR/metrics.jsonl" ]]; then
     last_metric=$(tail -1 "$MDLOAD_RUN_DIR/metrics.jsonl" | jq -r '.at_ns / 1000000000 | floor')
@@ -124,6 +145,10 @@ while (( SECONDS-started < seconds+30 )); do
   if (( sent>inserted && SECONDS-last_progress>=15 )); then
     if [[ $fault == F9 ]]; then reason=expected_poison_stall; else reason=pipeline_stall; fi
   fi
+  if [[ -f "$MDLOAD_RUN_DIR/sampler-heartbeat.txt" ]]; then
+    last_resource=$(cat "$MDLOAD_RUN_DIR/sampler-heartbeat.txt")
+    if (( $(date +%s)-last_resource>30 )); then reason=resource_telemetry_gap; fi
+  elif (( SECONDS-started>30 )); then reason=resource_telemetry_missing; fi
   load=$(load_value)
   if awk "BEGIN {exit !($load > 12)}"; then
     if (( high_load_since==0 )); then high_load_since=$SECONDS; fi
@@ -133,7 +158,8 @@ while (( SECONDS-started < seconds+30 )); do
   if [[ -n $reason ]]; then printf '%s\n' "$reason" > "$MDLOAD_RUN_DIR/abort.txt"; break; fi
   # The source's monotonic scheduler owns completion. Shell SECONDS is rounded.
   if jq -e '.running==false' "$MDLOAD_RUN_DIR/status.json" >/dev/null; then break; fi
-  sleep 2
+  remaining=$((next_safety_tick-SECONDS))
+  if (( remaining>0 )); then sleep "$remaining"; fi
 done
 if jq -e '.running==true' "$MDLOAD_RUN_DIR/status.json" >/dev/null && [[ ! -e "$MDLOAD_RUN_DIR/abort.txt" ]]; then
   printf '%s\n' source_completion_timeout > "$MDLOAD_RUN_DIR/abort.txt"
@@ -143,7 +169,7 @@ if [[ -n $fault_pid ]]; then wait "$fault_pid"; fi
 if [[ $fault == F9 && -f "$MDLOAD_RUN_DIR/abort.txt" ]]; then
   # Prove restart persistence before changing any run-owned broker state.
   "${compose[@]}" restart market-data
-  for attempt in $(seq 1 6); do
+  for ((attempt=0; attempt<6; attempt++)); do
     sleep 5
     "${compose[@]}" exec -T postgres psql -U mdload -d mdload -Atc 'SELECT count(*) FROM market_data.consumed_events' >> "$MDLOAD_RUN_DIR/poison-after-restart.txt"
   done
@@ -155,7 +181,7 @@ if [[ $fault == F9 && -f "$MDLOAD_RUN_DIR/abort.txt" ]]; then
   fi
 fi
 # Wait for both the source outbox and durable inserts, not merely scheduled completion.
-for attempt in $(seq 1 60); do
+for ((attempt=0; attempt<60; attempt++)); do
   sleep 2
   curl -fsS http://127.0.0.1:28090/status > "$MDLOAD_RUN_DIR/status.json"
   sent=$(jq -r '.sent' "$MDLOAD_RUN_DIR/status.json")
@@ -169,9 +195,12 @@ missing=$(jq -r '.missing' "$MDLOAD_RUN_DIR/reconcile.json")
 if (( missing>0 )); then
   # Outstanding at 120 seconds is not yet classified as lost.
   cp "$MDLOAD_RUN_DIR/reconcile.json" "$MDLOAD_RUN_DIR/outstanding-at-drain.json"
-  for attempt in $(seq 1 60); do sleep 5; done
+  for ((attempt=0; attempt<60; attempt++)); do sleep 5; done
   "${compose[@]}" run --rm mdload reconcile
 fi
 "${compose[@]}" stop collector observer
+kill "$sampler_pid" 2>/dev/null || true
+wait "$sampler_pid" 2>/dev/null || true
+sampler_pid=''
 "${compose[@]}" run --rm mdload report
 printf 'Run: %s\n' "$MDLOAD_RUN_DIR"

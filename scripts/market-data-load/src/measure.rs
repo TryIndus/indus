@@ -133,6 +133,11 @@ pub async fn reconcile(out: &Path, db: &str) -> Result<Value> {
     let pool = PgPool::connect(db).await?;
     let mut generator = Generator::new(plan.clone());
     let mut expected = Vec::new();
+    let mut observer_symbols = HashMap::<String, u64>::new();
+    let mut cursor_reconnects = HashMap::<String, u64>::new();
+    let mut equity_count = 0u64;
+    let mut crypto_count = 0u64;
+    let mut malformed_count = 0u64;
     let mut bar_count = 0u64;
     let mut quote_count = 0u64;
     let mut missing = 0u64;
@@ -145,23 +150,50 @@ pub async fn reconcile(out: &Path, db: &str) -> Result<Value> {
     let mut observed = HashMap::<String, Vec<u64>>::new();
     let mut fanout_ms = Vec::new();
     for frame in read_jsonl(&out.join("observer.jsonl"))? {
+        if frame["kind"] == "connect"
+            && frame["last_event_id"]
+                .as_str()
+                .is_some_and(|v| !v.is_empty())
+        {
+            *cursor_reconnects
+                .entry(frame["symbol"].as_str().unwrap_or("unknown").into())
+                .or_default() += 1;
+        }
         if let (Some(id), Some(at)) = (frame["id"].as_str(), frame["at_ns"].as_u64())
             && !id.is_empty()
         {
             observed.entry(id.into()).or_default().push(at);
+            *observer_symbols
+                .entry(frame["symbol"].as_str().unwrap_or("unknown").into())
+                .or_default() += 1;
         }
     }
     for (index, at) in times.iter().enumerate() {
         let seq = index as u64 + 1;
-        let value = generator.event(seq);
+        let mut value = generator.event(seq);
+        mdload::mutate_wire_event(&plan, &mut value);
         if *at != 0 {
-            let event = mdload::normalized(&value)?;
-            if matches!(event, indus_market_data::event::NormalizedEvent::Bar(_)) {
-                bar_count += 1;
-            } else {
-                quote_count += 1;
+            let event = match mdload::normalized(&value) {
+                Ok(event) => Some(event),
+                Err(_) if plan.fault == "F8" && seq == plan.rate * 10 + 1 => {
+                    malformed_count += 1;
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            if let Some(event) = event {
+                if matches!(event, indus_market_data::event::NormalizedEvent::Bar(_)) {
+                    bar_count += 1;
+                } else {
+                    quote_count += 1;
+                }
+                if event.symbol().contains('/') {
+                    crypto_count += 1;
+                } else {
+                    equity_count += 1;
+                }
+                expected.push((seq, *at, event));
             }
-            expected.push((seq, *at, event));
         }
         if expected.len() >= 1000 || index + 1 == times.len() {
             let ids: Vec<Uuid> = expected
@@ -228,7 +260,7 @@ pub async fn reconcile(out: &Path, db: &str) -> Result<Value> {
         mismatches += market_total.abs_diff(total);
     }
     let timeline:Vec<Value>=(0..=plan.seconds+120).map(|second|json!({"second":second,"sent":sends_by_second.get(&second).copied().unwrap_or(0),"inserted":inserts_by_second.get(&second).copied().unwrap_or(0)})).collect();
-    let value = json!({"at_ns":now_ns(),"bars":bar_count,"quotes":quote_count,"sent":times.iter().filter(|t|**t!=0).count(),"matched":matched,"missing":missing,"unexpected":unexpected,"field_mismatches":mismatches,"ingest_to_insert_ms":percentiles(insert_ms),"hold_insert_ms":percentiles(hold_ms),"ingest_to_fanout_ms":percentiles(fanout_ms),"timeline":timeline});
+    let value = json!({"at_ns":now_ns(),"observer_symbols":observer_symbols,"cursor_reconnects":cursor_reconnects,"equities":equity_count,"crypto":crypto_count,"malformed_sent":malformed_count,"bars":bar_count,"quotes":quote_count,"sent":times.iter().filter(|t|**t!=0).count(),"matched":matched,"missing":missing,"unexpected":unexpected,"field_mismatches":mismatches,"ingest_to_insert_ms":percentiles(insert_ms),"hold_insert_ms":percentiles(hold_ms),"ingest_to_fanout_ms":percentiles(fanout_ms),"timeline":timeline});
     save(&out.join("reconcile.json"), &value)?;
     Ok(value)
 }
@@ -389,7 +421,12 @@ pub fn report(out: &Path) -> Result<()> {
         .is_some_and(|n| n < plan.rate * plan.seconds)
         && !out.join("abort.txt").exists()
         && plan.fault.is_empty();
-    let verdict = if truncated {
+    let expected_stall = plan.fault == "F9"
+        && std::fs::read_to_string(out.join("abort.txt"))
+            .is_ok_and(|s| s.trim() == "expected_poison_stall");
+    let verdict = if expected_stall {
+        "EXPECTED_STALL"
+    } else if truncated {
         "INVALID"
     } else {
         p.verdict(plan.rate)
@@ -451,12 +488,20 @@ fn resource_evidence(out: &Path, plan: &Plan) -> Result<Value> {
     let mut memory_max = 0f64;
     let mut source_cpu_max = 0f64;
     let mut target_cpu_max = 0f64;
+    let mut stats_times = Vec::new();
+    let mut metric_times = Vec::new();
     let mut stats_count = 0;
     let mut restarts = false;
     for entry in std::fs::read_dir(out)? {
         let path = entry?.path();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        if name.starts_with("stats-") {
+        if name.starts_with("stats-") && name.ends_with(".jsonl") {
+            if let Ok(at) = chrono::NaiveDateTime::parse_from_str(
+                name.trim_start_matches("stats-").trim_end_matches(".jsonl"),
+                "%Y%m%dT%H%M%SZ",
+            ) {
+                stats_times.push(at.and_utc().timestamp() as f64);
+            }
             for sample in read_jsonl(&path)? {
                 let name = sample["Name"].as_str().unwrap_or("");
                 let pct = |key: &str| {
@@ -502,6 +547,7 @@ fn resource_evidence(out: &Path, plan: &Plan) -> Result<Value> {
                 max_gap = max_gap.max((at - prev) as f64 / 1e9);
             }
             previous = Some(at);
+            metric_times.push(at as f64 / 1e9);
         }
         if let Some(text) = sample["text"].as_str() {
             queue_max = queue_max.max(metric(text, "market_ingest_queue_depth").unwrap_or(0.));
@@ -513,6 +559,16 @@ fn resource_evidence(out: &Path, plan: &Plan) -> Result<Value> {
                 metric(text, "market_publish_duration_seconds_count").unwrap_or(publish_count);
         }
     }
+    let start = plan.epoch_ns as f64 / 1e9 + plan.warmup as f64;
+    let end = plan.epoch_ns as f64 / 1e9 + plan.seconds as f64;
+    let coverage_gap = |mut samples: Vec<f64>| {
+        samples.retain(|at| *at >= start && *at <= end);
+        samples.extend([start, end]);
+        samples.sort_by(f64::total_cmp);
+        samples.windows(2).map(|v| v[1] - v[0]).fold(0f64, f64::max)
+    };
+    let resource_gap = coverage_gap(stats_times);
+    max_gap = max_gap.max(coverage_gap(metric_times)).max(resource_gap);
     let db = read_jsonl(&out.join("postgres.jsonl"))?;
     let lag: Vec<f64> = db
         .iter()
@@ -565,7 +621,7 @@ fn resource_evidence(out: &Path, plan: &Plan) -> Result<Value> {
     };
     Ok(
         json!({"resource_ok":stats_count>0 && !restarts && memory_max<80.,"memory_percent_max":memory_max,"source_cpu_percent_max":source_cpu_max,"target_cpu_percent_max":target_cpu_max,
-        "generator_saturated":source_cpu_max/source_cpus>85.,"source_allocated_cpus":source_cpus,"source_cpu_percent_normalized_max":source_cpu_max/source_cpus,"telemetry_gap_seconds":max_gap,"lag_ok":lag_ok,"journal_lag_seconds":lag_p,"kafka_lag_slope":kafka_slope,
+        "generator_saturated":source_cpu_max/source_cpus>85.,"source_allocated_cpus":source_cpus,"source_cpu_percent_normalized_max":source_cpu_max/source_cpus,"telemetry_gap_seconds":max_gap,"resource_gap_seconds":resource_gap,"lag_ok":lag_ok,"journal_lag_seconds":lag_p,"kafka_lag_slope":kafka_slope,
         "publish_duration_seconds_sum":publish_sum,"publish_attempts":publish_count,"publish_histogram":publish_hist,"consume_persist_histogram":consume_hist,"ingest_queue_depth_max_sampled":queue_max}),
     )
 }

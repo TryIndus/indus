@@ -161,6 +161,23 @@ impl Generator {
         }
     }
 }
+// Fault payload mutation is shared with reconciliation; normal stages are unchanged.
+pub fn mutate_wire_event(plan: &Plan, event: &mut Value) {
+    if event["i"].as_u64() != Some(plan.rate * 10 + 1) {
+        return;
+    }
+    if plan.fault == "F8" {
+        event["T"] = json!("q");
+        event["bp"] = json!({"invalid":true});
+    }
+    if plan.fault == "F9" {
+        event["T"] = json!("q");
+        event["bp"] = json!(200);
+        event["ap"] = json!(100);
+        event["bs"] = json!(10);
+        event["as"] = json!(10);
+    }
+}
 pub fn normalized(event: &Value) -> Result<NormalizedEvent> {
     let feed = if event["S"].as_str().ok_or("missing symbol")?.contains('/') {
         FeedKind::Crypto
@@ -367,6 +384,38 @@ mod tests {
         let mut sample = pass;
         sample.backlog_slope = f64::NAN;
         assert_eq!(sample.verdict(100), "FAIL");
+    }
+
+    #[test]
+    fn named_faults_regenerate_the_exact_wire_payload() {
+        for fault in ["F8", "F9"] {
+            let plan = Plan {
+                fault: fault.into(),
+                ..Plan::default()
+            };
+            let mut generator = Generator::new(plan.clone());
+            let mut value = generator.event(plan.rate * 10 + 1);
+            let original = normalized(&value)
+                .unwrap()
+                .envelope()
+                .unwrap()
+                .event_id
+                .clone();
+            mutate_wire_event(&plan, &mut value);
+            if fault == "F8" {
+                assert!(normalized(&value).is_err());
+            } else {
+                let changed = normalized(&value).unwrap();
+                assert_ne!(changed.envelope().unwrap().event_id, original);
+                if let NormalizedEvent::Quote(q) = changed {
+                    assert!(
+                        q.ask_price.parse::<f64>().unwrap() < q.bid_price.parse::<f64>().unwrap()
+                    );
+                } else {
+                    panic!("poison must be a quote");
+                }
+            }
+        }
     }
 
     #[test]

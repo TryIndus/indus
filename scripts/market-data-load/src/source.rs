@@ -188,12 +188,7 @@ async fn connection(s: S, mut socket: WebSocket) {
                 let mut wire_events = frame.events.clone();
                 let plan = s.plan.lock().unwrap().clone();
                 if let Some(plan) = &plan {
-                    for event in &mut wire_events {
-                        if event["i"].as_u64() == Some(plan.rate * 10 + 1) {
-                            if plan.fault == "F8" { event["T"] = json!("q"); event["bp"] = json!({"invalid":true}); }
-                            if plan.fault == "F9" { event["T"] = json!("q"); event["bp"] = json!(200); event["ap"] = json!(100); event["bs"] = json!(10); event["as"] = json!(10); }
-                        }
-                    }
+                    for event in &mut wire_events { mdload::mutate_wire_event(plan,event); }
                 }
                 let text=serde_json::to_string(&wire_events).unwrap();
                 let payload_bytes=text.len();

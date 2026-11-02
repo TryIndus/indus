@@ -64,6 +64,31 @@ async fn reconciles_real_durable_rows_and_detects_corruption() {
     sqlx::query("DELETE FROM market_data.consumed_events WHERE event_id IN (SELECT event_id FROM market_data.quotes WHERE provider_sequence=1 UNION ALL SELECT event_id FROM market_data.bars WHERE provider_sequence=1)").execute(&pool).await.unwrap();
     let result = measure::reconcile(&out, &url).await.unwrap();
     assert_eq!(result["missing"], 1);
+    sqlx::query("TRUNCATE market_data.consumed_events, market_data.quotes, market_data.bars, market_data.direct_event_journal").execute(&pool).await.unwrap();
+    let fault_out = out.join("malformed-last-item");
+    std::fs::create_dir(&fault_out).unwrap();
+    let fault_plan = Plan {
+        rate: 1,
+        seconds: 11,
+        fault: "F8".into(),
+        ..Plan::default()
+    };
+    save(&fault_out.join("plan.json"), &fault_plan).unwrap();
+    let mut generator = Generator::new(fault_plan.clone());
+    let mut ledger = Ledger::create(&fault_out.join("send-times.bin"), 11).unwrap();
+    for seq in 1..=11 {
+        let mut value = generator.event(seq);
+        mdload::mutate_wire_event(&fault_plan, &mut value);
+        ledger.sent(seq, mdload::now_ns()).unwrap();
+        if let Ok(event) = normalized(&value) {
+            store.persist_direct(&event).await.unwrap();
+        }
+    }
+    let result = measure::reconcile(&fault_out, &url).await.unwrap();
+    assert_eq!(result["matched"], 10);
+    assert_eq!(result["malformed_sent"], 1);
+    assert_eq!(result["missing"], 0);
+    assert_eq!(result["unexpected"], 0);
     pool.close().await;
     drop(store);
     sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))

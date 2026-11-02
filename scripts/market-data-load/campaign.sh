@@ -63,11 +63,24 @@ confirm() {
 for MDLOAD_TRANSPORT in postgres kafka; do
   export MDLOAD_TRANSPORT MDLOAD_HOT=false
   export MDLOAD_SERVICE_IMAGE="$MDLOAD_BASELINE_IMAGE" MDLOAD_BASELINE=true
-  run_plateau baseline-correctness 50 60 0 > /dev/null
+  for MDLOAD_HOT in false true; do
+    export MDLOAD_HOT
+    verdict=$(run_plateau "baseline-correctness-$MDLOAD_HOT" 50 60 0)
+    if [[ $verdict != PASS ]]; then echo "Baseline correctness did not pass" >&2; exit 1; fi
+  done
+  export MDLOAD_HOT=false
   # Baseline images have no new cursor metrics. Database-only classification is explicit in reports.
   ramp baseline 100
   printf '%s baseline %s %s\n' "$MDLOAD_TRANSPORT" "$last_pass" "$first_fail" >> "$campaign/limits.txt"
   export MDLOAD_SERVICE_IMAGE=indus-mdload-market-data:local MDLOAD_BASELINE=false
+  for MDLOAD_HOT in false true; do
+    export MDLOAD_HOT
+    correctness=$(run_plateau "correctness-$MDLOAD_HOT" 50 60 0)
+    if [[ $correctness != PASS ]]; then echo "Correctness did not pass" >&2; exit 1; fi
+    if ! jq -e '.observer_symbols.AAPL>0 and .observer_symbols["BTC/USD"]>0 and .cursor_reconnects.AAPL>0 and .cursor_reconnects["BTC/USD"]>0' "$campaign/$MDLOAD_TRANSPORT-correctness-$MDLOAD_HOT/reconcile.json" >/dev/null; then
+      echo "Both observer symbols and cursor reconnects are required" >&2; exit 1
+    fi
+  done
   # A separate observer challenge is not included in capacity comparisons.
   MDLOAD_SLOW_OBSERVER=true MDLOAD_SYMBOL_COUNT=2 MDLOAD_SYMBOLS=AAPL,BTC/USD MDLOAD_HOT=true run_plateau observer-challenge 1000 60 0 > /dev/null
   if ! jq -e '.slow_consumer_gap==true' "$campaign/$MDLOAD_TRANSPORT-observer-challenge/slow-observer.json" >/dev/null; then
@@ -76,8 +89,6 @@ for MDLOAD_TRANSPORT in postgres kafka; do
   uniform_confirmed=100
   for MDLOAD_HOT in false true; do
     export MDLOAD_HOT
-    correctness=$(run_plateau "correctness-$MDLOAD_HOT" 50 60 0)
-    if [[ $correctness != PASS ]]; then echo 'Correctness did not pass; campaign stopped' >&2; exit 1; fi
     start=100
     if [[ $MDLOAD_HOT == true ]]; then start=$((uniform_confirmed/2)); fi
     ramp "$MDLOAD_HOT" "$start"
