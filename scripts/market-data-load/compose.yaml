@@ -70,6 +70,38 @@ services:
     <<: *tool
     profiles: [tools]
     command: [report]
+  speedtest:
+    <<: *tool
+    profiles: [tools]
+    command: [speedtest]
+    cpuset: ${MDLOAD_TOOL_CPUSET:-7}
+    environment:
+      <<: *tool-env
+      MDLOAD_SOURCE: http://source:8090
+      MDLOAD_HOST_RUN_DIR: ${MDLOAD_RUN_DIR}
+      MDLOAD_TRANSPORT: ${MDLOAD_TRANSPORT:-postgres}
+      MDLOAD_GENERATOR_ONLY: ${MDLOAD_GENERATOR_ONLY:-false}
+      MDLOAD_PROFILE: ${MDLOAD_PROFILE:-prod-shaped}
+      MDLOAD_LATENCY_MS: ${MDLOAD_LATENCY_MS:-0}
+      MDLOAD_START_RATE: ${MDLOAD_START_RATE:-200}
+      MDLOAD_MAX_RATE: ${MDLOAD_MAX_RATE:-50000}
+      MDLOAD_STEP_SECONDS: ${MDLOAD_STEP_SECONDS:-15}
+      MDLOAD_P99_MS: ${MDLOAD_P99_MS:-1000}
+      MDLOAD_MAX_MINUTES: ${MDLOAD_MAX_MINUTES:-15}
+      MDLOAD_HOT: ${MDLOAD_HOT:-false}
+      MDLOAD_FRAME_MAX: ${MDLOAD_FRAME_MAX:-10}
+      MDLOAD_SYMBOL_COUNT: ${MDLOAD_SYMBOL_COUNT:-200}
+      MDLOAD_TARGET_CPUS: ${MDLOAD_TARGET_CPU_BUDGET:-2}
+      MDLOAD_DB_CPUS: ${MDLOAD_DB_CPU_BUDGET:-2}
+  sink:
+    <<: *tool
+    profiles: [sink]
+    command: [sink]
+    cpus: ${MDLOAD_TARGET_CPUS:-2}
+    cpuset: ${MDLOAD_TARGET_CPUSET:-0-1}
+    environment:
+      <<: *tool-env
+      MDLOAD_SYMBOLS: ${MDLOAD_SYMBOLS:?set generated symbols}
   redpanda:
     profiles: [kafka]
     image: docker.redpanda.com/redpandadata/redpanda:v25.2.1

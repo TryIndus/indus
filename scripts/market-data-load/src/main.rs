@@ -1,5 +1,6 @@
 mod measure;
 mod source;
+mod speedtest;
 use mdload::Result;
 use std::path::PathBuf;
 #[tokio::main]
@@ -16,8 +17,10 @@ async fn main() -> Result<()> {
         "collect"=>measure::collect(out,base,std::env::var("DATABASE_URL")?).await?,
         "reconcile"=> { measure::reconcile(&out,&std::env::var("DATABASE_URL")?).await?; },
         "report"=>measure::report(&out)?,
+        "speedtest"=>speedtest::run().await?,
+        "sink"=>speedtest::sink().await?,
         "symbols"=>println!("{}",mdload::Plan::default().symbols().join(",")),
-        _=>return Err("usage: mdload source|observer|collect|reconcile|report|symbols; configure through MDLOAD_OUT, MDLOAD_TARGET, DATABASE_URL; POST a Plan to source /stage".into()),
+        _=>return Err("usage: mdload source|observer|collect|reconcile|report|speedtest|sink|symbols; configure through MDLOAD_OUT, MDLOAD_TARGET, DATABASE_URL; POST a Plan to source /stage".into()),
     }
     Ok(())
 }

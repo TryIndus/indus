@@ -1,4 +1,4 @@
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use indus_market_data::{
     event::NormalizedEvent,
     provider::{FeedKind, parse_message},
@@ -12,6 +12,7 @@ use std::{
     path::Path,
 };
 
+pub mod speed;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub const EVENT_CAP: u64 = 20_000_000;
 pub fn now_ns() -> u64 {
@@ -128,6 +129,12 @@ impl Generator {
     }
     // Call in sequence order, including scheduled events which are never sent.
     pub fn event(&mut self, seq: u64) -> Value {
+        let base_ns = self.plan.epoch_ns + seq * 1_000_000_000 / self.plan.rate;
+        self.event_at(seq, base_ns, base_ns + seq)
+    }
+    /// Builds event `seq` for an explicit schedule time. `minute_ns` selects the bar minute;
+    /// `quote_ns` is the quote timestamp and must be unique per event for unique identities.
+    pub fn event_at(&mut self, seq: u64, minute_ns: u64, quote_ns: u64) -> Value {
         let random = hash(seq ^ self.plan.seed);
         let index = if self.plan.hot {
             self.cdf
@@ -138,8 +145,7 @@ impl Generator {
         };
         let symbol = &self.symbols[index];
         let epoch = DateTime::from_timestamp_nanos(self.plan.epoch_ns as i64);
-        let elapsed_ns = seq * 1_000_000_000 / self.plan.rate;
-        let minute = (self.plan.epoch_ns + elapsed_ns) as i64 / 60_000_000_000;
+        let minute = minute_ns as i64 / 60_000_000_000;
         let previous = self.bars.get(&index).copied();
         let candidate = hash(random) % 100 < self.plan.bar_percent;
         let bar_minute = if self.plan.historical {
@@ -156,7 +162,7 @@ impl Generator {
             json!({"T":"b","S":symbol,"t":DateTime::<Utc>::from_timestamp(bar_minute * 60,0).unwrap().to_rfc3339_opts(SecondsFormat::Nanos,true),
                 "o":format!("{price:.6}"),"h":format!("{:.6}",price+1.),"l":format!("{:.6}",price-1.),"c":format!("{price:.6}"),"v":100,"n":10,"vw":format!("{price:.6}"),"i":seq})
         } else {
-            json!({"T":"q","S":symbol,"t":(epoch + Duration::nanoseconds((elapsed_ns + seq) as i64)).to_rfc3339_opts(SecondsFormat::Nanos,true),
+            json!({"T":"q","S":symbol,"t":DateTime::from_timestamp_nanos(quote_ns as i64).to_rfc3339_opts(SecondsFormat::Nanos,true),
                 "bp":format!("{price:.6}"),"ap":format!("{:.6}",price+0.01),"bs":10,"as":20,"c":["R"],"z":"C","i":seq})
         }
     }
@@ -225,7 +231,7 @@ impl Ledger {
             .collect())
     }
 }
-#[derive(Default, Debug, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct Percentiles {
     pub count: usize,
     pub p50: f64,
@@ -334,6 +340,25 @@ mod tests {
                         assert_eq!(b.window_start.unwrap().seconds % 60, 0);
                     }
                 }
+            }
+        }
+    }
+    #[test]
+    fn speed_test_timestamps_give_unique_valid_events_at_any_rate() {
+        let mut generator = Generator::new(Plan {
+            epoch_ns: 1_793_635_200_000_000_000,
+            ..Plan::default()
+        });
+        let mut ids = std::collections::HashSet::new();
+        let mut t = 1_793_635_200_000_000_000u64;
+        for seq in 1..=50_000u64 {
+            // Bursty schedule: many events share a tick, then the clock jumps.
+            t = if seq % 97 == 0 { t + 7_000_000 } else { t + 1 };
+            let value = generator.event_at(seq, t, t);
+            let event = normalized(&value).unwrap();
+            assert!(ids.insert(event.envelope().unwrap().event_id.clone()));
+            if let NormalizedEvent::Quote(q) = event {
+                assert_eq!(q.observed_at.unwrap().nanos as u64, (t % 1_000_000_000));
             }
         }
     }

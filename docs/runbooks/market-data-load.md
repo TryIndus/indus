@@ -68,6 +68,77 @@ container. Run that script's Compose steps with
 18081. Network-attached test containers use `postgres:5432` and `redpanda:9092`.
 Do not change the verification script to use a host toolchain or the default project.
 
+## Speed test (quick limit check)
+
+`scripts/market-data-load/speedtest.sh` answers one question in about 3 to 10
+minutes: how many events per second the pipeline sustains on this machine. It
+starts one stack, raises the source rate in steps on that same stack, and stops
+when a step is not sustained. It prints a live line per second (sent and stored
+per second, backlog, p99 latency, container CPU) and a final result block.
+
+```bash
+scripts/market-data-load/speedtest.sh                      # PostgreSQL direct, as production
+scripts/market-data-load/speedtest.sh --transport kafka    # Kafka / Redpanda
+scripts/market-data-load/speedtest.sh --generator-only     # load generator ceiling
+scripts/market-data-load/speedtest.sh --db-latency-ms 1    # approximate RDS round trip
+```
+
+The images come from the same build as the plateau tooling (`indus-mdload:local`
+and `indus-mdload-market-data:local`). Run `--help` for every option.
+
+How a run proceeds:
+
+1. Steps double from `--start-rate` (default 200 events/s) up to `--max-rate`
+   (default 50,000), each held for `--step-seconds` (default 15).
+2. Each step is judged on its settled part, without the first few seconds. It
+   passes when the source reached at least 97% of the rate, durable stores reached
+   at least 97% of what was sent, the backlog grew by no more than 3% of the
+   events sent, schedule-to-insert p99 stayed under `--p99-ms` (default 1000), and
+   there were no publish retries, reconnects, rejections, duplicates or restarts.
+3. A failed step is retried once after the backlog drains, so a single noisy
+   second on a shared laptop cannot end the test. Two failures at a rate set the
+   upper bracket.
+4. The tool bisects between the last passing and the first failing rate until
+   they are within 10%. It then confirms the best rate with a hold twice as long,
+   stepping down 10% at most twice if that fails.
+5. After a final drain it compares the source's sent count with
+   `market_data.consumed_events` rows. Event IDs are unique, so the difference is
+   the number of unaccounted events.
+
+What it measures:
+
+- **Sustained throughput** is the measured durable store rate of the confirmed
+  step. **Peak 1-second store rate** is the best single second; it shows burst
+  capacity, not a sustainable rate.
+- **Latency** is `consumed_at - occurred_at` for quotes. In speed-test mode each
+  quote's timestamp is its scheduled wall-clock time, so this covers generator
+  scheduling, the WebSocket, the ingest queue, transport and the database insert.
+  About 200 rows a second are sampled through the journal sequence (direct) or the
+  Kafka offset index, so sampling stays cheap at any rate.
+- **Likely bottleneck** comes from the failing step: container CPU against its
+  allocation, a full ingest queue (the transport or database is not keeping up),
+  or, in Kafka mode, Kafka accepting events faster than the consumer stores them.
+  It is a pointer from these signals, not a profile.
+- **Generator limit.** When the source cannot reach a rate and its outbox is not
+  backed up, the run ends as generator-limited and the result is a lower bound.
+  Use `--generator-only` to measure the generator against a null consumer.
+
+Differences from the plateau campaign: the speed-test source keeps counters only.
+It writes no per-event ledger or frame log, so the speed test checks counts, not
+fields. The database also grows across steps instead of starting empty each step.
+Use `run.sh` for audited, field-level reconciliation of a specific rate.
+
+Safety: the wrapper checks ports and disk before starting, stops the source when
+host disk falls below 10 GiB or market-data memory exceeds 90% of its limit, and
+removes only the `indus-mdload` project's containers and volumes on exit. Results
+go to `scripts/market-data-load/runs/speedtest-<UTC time>-<transport>/`:
+`speedtest.log` (the console output), `speedtest.json` (summary and every step),
+`speedtest-timeline.jsonl` (per-second samples), `stats.jsonl` and container logs.
+
+The local number describes this laptop's Docker VM, where direct-mode commits are
+bounded by the VM's disk flush cost. Use it to compare changes, not as production
+capacity.
+
 ## Single plateau
 
 ```bash

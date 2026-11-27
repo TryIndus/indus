@@ -1859,6 +1859,7 @@ dependencies = [
  "socket2",
  "sqlx",
  "tokio",
+ "tokio-tungstenite",
  "uuid",
 ]
 

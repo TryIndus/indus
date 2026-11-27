@@ -17,6 +17,7 @@ socket2 = "0.6.5"
 serde_json = "1.0.149"
 sqlx = { version = "0.8.6", default-features = false, features = ["chrono", "postgres", "runtime-tokio-rustls", "uuid", "json"] }
 tokio = { version = "1.49.0", features = ["full"] }
+tokio-tungstenite = "0.29.0"
 uuid = { version = "1.19.0", features = ["serde", "v5"] }
 
 [profile.dev]
