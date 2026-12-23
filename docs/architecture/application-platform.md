@@ -12,7 +12,7 @@
 
 Rails also owns two provider boundaries:
 
-- The fundamentals interface preserves current Yahoo Finance behavior behind normalized application types.
+- The fundamentals interface preserves current Yahoo Finance behavior behind normalized application types. Indus symbols use a slash for crypto pairs (`BTC/USD`) and a dot for share classes (`BRK.B`); `YahooSymbol` translates them at the adapter, so provider spellings must not reach new code. Market capitalization and P/E are omitted when Yahoo does not supply them, because share counts are not comparable across dual-class shares and ADRs.
 - `ModelGateway` exposes provider-neutral tasks, prompt versions, structured results, usage, and errors. The Gemini adapter is the only initial model implementation and receives its token only from server configuration.
 
 ### Contracts

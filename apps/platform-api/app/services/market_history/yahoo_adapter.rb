@@ -13,7 +13,7 @@ module MarketHistory
 
     def fetch(symbol:)
       normalized = normalized_symbol(symbol)
-      uri = URI("#{ENDPOINT}/#{URI.encode_www_form_component(normalized)}")
+      uri = URI("#{ENDPOINT}/#{URI.encode_www_form_component(YahooSymbol.to_provider(normalized))}")
       uri.query = URI.encode_www_form(range: "1y", interval: "1d", events: "history")
       request = Net::HTTP::Get.new(uri, { "Accept" => "application/json", "User-Agent" => "Indus/1.0" })
       response = Timeout.timeout(DEFAULT_TIMEOUT) do
@@ -21,6 +21,7 @@ module MarketHistory
           http.request(request)
         end
       end
+      raise FundamentalsProvider::NotFound, "symbol history not found" if response.is_a?(Net::HTTPNotFound)
       raise FundamentalsProvider::Error, "market history provider unavailable" unless response.is_a?(Net::HTTPSuccess)
 
       result = JSON.parse(response.body).dig("chart", "result", 0)

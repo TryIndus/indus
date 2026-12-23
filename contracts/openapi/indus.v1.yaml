@@ -1105,6 +1105,8 @@ components:
           type: number
           minimum: -100
           maximum: 100000
+        currency:
+          $ref: "#/components/schemas/CurrencyCode"
     WatchlistQuote:
       type: object
       additionalProperties: false
@@ -1123,6 +1125,8 @@ components:
           type: number
           minimum: -100
           maximum: 100000
+        currency:
+          $ref: "#/components/schemas/CurrencyCode"
     PositiveDecimal:
       type: string
       pattern: "^(?=.{1,29}$)(?=.*[1-9])(?:0|[1-9][0-9]{0,17})(?:\\.[0-9]{1,10})?$"

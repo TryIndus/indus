@@ -57,6 +57,51 @@ RSpec.describe Fundamentals::YahooAdapter do
     expect(transport.requests.length).to eq(2)
   end
 
+  it "falls back to operating revenue so margins survive a missing total revenue series" do
+    quote = { spark: { result: [ { symbol: "TSM", response: [ { meta: { regularMarketPrice: 349.85,
+      currency: "USD" } } ] } ] } }.to_json
+    timeseries = { timeseries: { result: [
+      { meta: { type: [ "trailingTotalRevenue" ] } },
+      { trailingNetIncome: [ { currencyCode: "TWD", reportedValue: { raw: 50 } } ] },
+      { trailingOperatingRevenue: [ { currencyCode: "TWD", reportedValue: { raw: 100 } } ] }
+    ] } }.to_json
+
+    metrics = described_class.new(transport: FakeFundamentalsTransport.new(bodies: [ quote, timeseries ]))
+      .fetch(symbol: "TSM").metrics
+
+    expect(metrics).to include("revenue_ttm" => 100, "net_margin" => 0.5, "currency" => "USD",
+      "financialCurrency" => "TWD")
+  end
+
+  it "prefers total revenue over operating revenue" do
+    quote = { spark: { result: [ { symbol: "AAPL", response: [ { meta: { regularMarketPrice: 1 } } ] } ] } }.to_json
+    timeseries = { timeseries: { result: [
+      { trailingOperatingRevenue: [ { reportedValue: { raw: 90 } } ] },
+      { trailingTotalRevenue: [ { reportedValue: { raw: 100 } } ] }
+    ] } }.to_json
+
+    metrics = described_class.new(transport: FakeFundamentalsTransport.new(bodies: [ quote, timeseries ]))
+      .fetch(symbol: "AAPL").metrics
+
+    expect(metrics).to include("revenue_ttm" => 100)
+  end
+
+  it "translates crypto pairs and share classes to provider symbols and back" do
+    body = { spark: { result: [
+      { symbol: "BTC-USD", response: [ { meta: { regularMarketPrice: 47_000 } } ] },
+      { symbol: "BRK-B", response: [ { meta: { regularMarketPrice: 585 } } ] },
+      { symbol: "SHOP.TO", response: [ { meta: { regularMarketPrice: 256 } } ] }
+    ] } }.to_json
+    transport = FakeFundamentalsTransport.new(body: body)
+
+    snapshots = described_class.new(transport: transport)
+      .fetch_many(symbols: %w[BTC/USD BTC-USD BRK.B SHOP.TO], timeout: 2)
+
+    expect(snapshots.keys).to contain_exactly("BTC/USD", "BTC-USD", "BRK.B", "SHOP.TO")
+    expect(snapshots.fetch("BTC/USD").symbol).to eq("BTC/USD")
+    expect(URI.decode_www_form(transport.request.uri.query).to_h).to include("symbols" => "BTC-USD,BRK-B,SHOP.TO")
+  end
+
   it "fetches a bounded symbol batch in one provider request" do
     body = { spark: { result: [
       { symbol: "AAPL", response: [ { meta: { regularMarketPrice: 218.27, regularMarketChangePercent: 1.1 } } ] },

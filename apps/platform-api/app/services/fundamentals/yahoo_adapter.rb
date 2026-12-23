@@ -7,10 +7,12 @@ module Fundamentals
     TIMESERIES_ENDPOINT = "https://query1.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries".freeze
     MAX_BATCH_SIZE = 25
     DEFAULT_TIMEOUT = 10
+    # Yahoo often omits total revenue; operating revenue then stands in for it. Earlier entries win.
     TIMESERIES_METRICS = {
       "trailingMarketCap" => "market_cap",
       "trailingPeRatio" => "trailing_pe_ratio",
       "trailingTotalRevenue" => "revenue_ttm",
+      "trailingOperatingRevenue" => "revenue_ttm",
       "trailingGrossProfit" => "gross_profit_ttm",
       "trailingOperatingIncome" => "operating_income_ttm",
       "trailingNetIncome" => "net_income_ttm",
@@ -43,8 +45,9 @@ module Fundamentals
       timeout = Float(timeout)
       raise Error, "fundamentals provider deadline exceeded" unless timeout.positive?
 
+      requested = normalized.group_by { |symbol| YahooSymbol.to_provider(symbol) }
       uri = URI(ENDPOINT)
-      uri.query = URI.encode_www_form(symbols: normalized.join(","), range: "1d", interval: "1d")
+      uri.query = URI.encode_www_form(symbols: requested.keys.join(","), range: "1d", interval: "1d")
       request = Net::HTTP::Get.new(uri, { "Accept" => "application/json", "User-Agent" => "Indus/1.0" })
       response = Timeout.timeout(timeout) do
         @transport.start(uri.host, uri.port, use_ssl: true, open_timeout: [ 3, timeout ].min,
@@ -52,22 +55,24 @@ module Fundamentals
           http.request(request)
         end
       end
+      return {} if response.is_a?(Net::HTTPNotFound)
       raise Error, "fundamentals provider unavailable" unless response.is_a?(Net::HTTPSuccess)
 
       quotes = JSON.parse(response.body).dig("spark", "result")
       raise Error, "fundamentals provider returned invalid data" unless quotes.is_a?(Array)
 
       as_of = Time.current
-      quotes.filter_map do |quote|
-        symbol = quote["symbol"].to_s.upcase
-        next unless normalized.include?(symbol)
+      quotes.flat_map do |quote|
         meta = quote.dig("response", 0, "meta")
-        next unless meta.is_a?(Hash)
+        next [] unless meta.is_a?(Hash)
 
-        [ symbol, FundamentalsSnapshot.new(symbol: symbol, as_of: as_of,
-          metrics: meta.slice("regularMarketPrice", "regularMarketChangePercent", "regularMarketDayHigh",
-            "regularMarketDayLow", "regularMarketVolume", "fiftyTwoWeekHigh", "fiftyTwoWeekLow", "shortName"),
-          source_reference: "yahoo:spark:#{symbol}") ]
+        requested.fetch(quote["symbol"].to_s.upcase, []).map do |symbol|
+          [ symbol, FundamentalsSnapshot.new(symbol: symbol, as_of: as_of,
+            metrics: meta.slice("regularMarketPrice", "regularMarketChangePercent", "regularMarketDayHigh",
+              "regularMarketDayLow", "regularMarketVolume", "fiftyTwoWeekHigh", "fiftyTwoWeekLow", "shortName",
+              "currency"),
+            source_reference: "yahoo:spark:#{symbol}") ]
+        end
       end.to_h
     rescue ArgumentError, JSON::ParserError, SocketError, SystemCallError, Timeout::Error => error
       raise Error, "fundamentals provider failed: #{error.class}"
@@ -76,7 +81,7 @@ module Fundamentals
     private
 
     def enrich(snapshot)
-      uri = URI("#{TIMESERIES_ENDPOINT}/#{URI.encode_www_form_component(snapshot.symbol)}")
+      uri = URI("#{TIMESERIES_ENDPOINT}/#{URI.encode_www_form_component(YahooSymbol.to_provider(snapshot.symbol))}")
       uri.query = URI.encode_www_form(
         type: TIMESERIES_METRICS.keys.join(","),
         period1: 5.years.ago.to_i,
@@ -93,12 +98,14 @@ module Fundamentals
       rows = JSON.parse(response.body).dig("timeseries", "result")
       raise Error, "fundamentals timeseries returned invalid data" unless rows.is_a?(Array)
 
-      metrics = rows.each_with_object({}) do |row, result|
-        provider_key = TIMESERIES_METRICS.keys.find { |key| row[key].is_a?(Array) }
-        next unless provider_key
+      metrics = TIMESERIES_METRICS.each_with_object({}) do |(provider_key, name), result|
+        latest = rows.find { |row| row[provider_key].is_a?(Array) }&.fetch(provider_key)&.last
+        value = latest&.dig("reportedValue", "raw")
+        next if result.key?(name) || !value.is_a?(Numeric)
 
-        value = row[provider_key].last&.dig("reportedValue", "raw")
-        result[TIMESERIES_METRICS.fetch(provider_key)] = value if value.is_a?(Numeric)
+        result[name] = value
+        # Statements can be reported in another currency than the quote, e.g. TWD for TSM.
+        result["financialCurrency"] = latest["currencyCode"] if name == "revenue_ttm" && latest["currencyCode"].present?
       end
       add_derived_metrics!(metrics)
 

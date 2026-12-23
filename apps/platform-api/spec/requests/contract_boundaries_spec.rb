@@ -155,6 +155,22 @@ RSpec.describe "OpenAPI product boundaries", type: :request do
     expect(ModelGateway).not_to have_received(:default)
   end
 
+  it "keeps dots and encoded slashes in instrument path symbols" do
+    provider = instance_double(FundamentalsProvider)
+    allow(FundamentalsProvider).to receive(:default).and_return(provider)
+    allow(provider).to receive(:fetch) do |symbol:|
+      FundamentalsSnapshot.new(symbol: symbol, as_of: Time.current, metrics: {}, source_reference: "fixture")
+    end
+
+    { "BRK.B" => "BRK.B", "SHOP.TO" => "SHOP.TO", "BTC%2FUSD" => "BTC/USD" }.each do |path, symbol|
+      [ "/v1", "/api/v1" ].each do |prefix|
+        get "#{prefix}/fundamentals/#{path}", headers: auth
+        expect(response).to have_http_status(:ok)
+        expect(JSON.parse(response.body)).to include("symbol" => symbol)
+      end
+    end
+  end
+
   it "classifies fundamentals validation, absence, and upstream failure" do
     providers = [
       instance_double(FundamentalsProvider, fetch: -> { raise FundamentalsProvider::InvalidSymbol }),
