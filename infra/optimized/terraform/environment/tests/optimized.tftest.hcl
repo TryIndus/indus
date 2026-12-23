@@ -102,9 +102,31 @@ run "supplementary_monitoring_can_be_restored" {
   }
 }
 
+run "sending_domain_keeps_the_default_sender" {
+  command = plan
+  variables {
+    enable_ses_sending_domain    = true
+    enable_branded_cognito_email = false
+  }
+  assert {
+    condition     = length(aws_ses_domain_identity.cognito) == 1 && length(aws_route53_record.cognito_dkim) == 3 && length(aws_cognito_user_pool.this.email_configuration) == 0
+    error_message = "Preparing or keeping the SES domain must not change Cognito's sender."
+  }
+}
+
+run "branded_sender_requires_the_sending_domain" {
+  command = plan
+  variables {
+    enable_ses_sending_domain    = false
+    enable_branded_cognito_email = true
+  }
+  expect_failures = [aws_cognito_user_pool.this]
+}
+
 run "branded_cognito_confirmation_email_uses_ses" {
   command = plan
   variables {
+    enable_ses_sending_domain    = true
     enable_branded_cognito_email = true
   }
   assert {
@@ -137,14 +159,15 @@ run "branded_cognito_confirmation_email_uses_ses" {
   }
 }
 
-run "default_cognito_sender_can_be_restored" {
+run "ses_is_absent_when_disabled" {
   command = plan
   variables {
+    enable_ses_sending_domain    = false
     enable_branded_cognito_email = false
   }
   assert {
     condition     = length(aws_cognito_user_pool.this.email_configuration) == 0 && length(aws_ses_domain_identity.cognito) == 0 && length(aws_ses_domain_mail_from.cognito) == 0
-    error_message = "Disabling the production switch must restore Cognito's default sender."
+    error_message = "Disabling both switches must leave no SES resources and use Cognito's default sender."
   }
 }
 

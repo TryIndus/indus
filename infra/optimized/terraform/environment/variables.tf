@@ -66,9 +66,15 @@ variable "tags" {
 }
 variable "cognito_callback_urls" { type = list(string) }
 variable "cognito_logout_urls" { type = list(string) }
+variable "enable_ses_sending_domain" {
+  type        = bool
+  description = "Create the SES domain identity and its DNS records. Does not change which sender Cognito uses."
+  default     = false
+}
 variable "enable_branded_cognito_email" {
-  type    = bool
-  default = false
+  type        = bool
+  description = "Send Cognito codes through the SES domain. Requires enable_ses_sending_domain and SES production access."
+  default     = false
 }
 variable "ecr_repository_arns" {
   type        = map(string)

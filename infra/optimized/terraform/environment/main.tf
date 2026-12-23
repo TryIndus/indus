@@ -325,7 +325,7 @@ resource "aws_cognito_user_pool" "this" {
     content {
       email_sending_account = "DEVELOPER"
       from_email_address    = "Indus <notifications@${var.public_domain_name}>"
-      source_arn            = aws_ses_domain_identity.cognito[0].arn
+      source_arn            = one(aws_ses_domain_identity.cognito[*].arn)
     }
   }
   dynamic "verification_message_template" {
@@ -348,18 +348,24 @@ resource "aws_cognito_user_pool" "this" {
   }
   tags       = local.common_tags
   depends_on = [aws_ses_domain_identity_verification.cognito, aws_route53_record.cognito_dkim, aws_route53_record.cognito_mail_from_mx, aws_route53_record.cognito_mail_from_spf]
+  lifecycle {
+    precondition {
+      condition     = !var.enable_branded_cognito_email || var.enable_ses_sending_domain
+      error_message = "Set enable_ses_sending_domain before switching Cognito to the branded sender."
+    }
+  }
 }
 data "aws_route53_zone" "branded_email" {
-  count        = var.enable_branded_cognito_email ? 1 : 0
+  count        = var.enable_ses_sending_domain ? 1 : 0
   name         = "${var.public_domain_name}."
   private_zone = false
 }
 resource "aws_ses_domain_identity" "cognito" {
-  count  = var.enable_branded_cognito_email ? 1 : 0
+  count  = var.enable_ses_sending_domain ? 1 : 0
   domain = var.public_domain_name
 }
 resource "aws_route53_record" "cognito_ses_verification" {
-  count   = var.enable_branded_cognito_email ? 1 : 0
+  count   = var.enable_ses_sending_domain ? 1 : 0
   zone_id = data.aws_route53_zone.branded_email[0].zone_id
   name    = "_amazonses.${var.public_domain_name}"
   type    = "TXT"
@@ -367,23 +373,23 @@ resource "aws_route53_record" "cognito_ses_verification" {
   records = [aws_ses_domain_identity.cognito[0].verification_token]
 }
 resource "aws_ses_domain_identity_verification" "cognito" {
-  count      = var.enable_branded_cognito_email ? 1 : 0
+  count      = var.enable_ses_sending_domain ? 1 : 0
   domain     = aws_ses_domain_identity.cognito[0].domain
   depends_on = [aws_route53_record.cognito_ses_verification]
 }
 resource "aws_ses_domain_dkim" "cognito" {
-  count  = var.enable_branded_cognito_email ? 1 : 0
+  count  = var.enable_ses_sending_domain ? 1 : 0
   domain = aws_ses_domain_identity.cognito[0].domain
 }
 resource "aws_ses_domain_mail_from" "cognito" {
-  count                  = var.enable_branded_cognito_email ? 1 : 0
+  count                  = var.enable_ses_sending_domain ? 1 : 0
   domain                 = aws_ses_domain_identity.cognito[0].domain
   mail_from_domain       = "bounce.${var.public_domain_name}"
   behavior_on_mx_failure = "UseDefaultValue"
   depends_on             = [aws_ses_domain_identity_verification.cognito]
 }
 resource "aws_route53_record" "cognito_mail_from_mx" {
-  count   = var.enable_branded_cognito_email ? 1 : 0
+  count   = var.enable_ses_sending_domain ? 1 : 0
   zone_id = data.aws_route53_zone.branded_email[0].zone_id
   name    = aws_ses_domain_mail_from.cognito[0].mail_from_domain
   type    = "MX"
@@ -391,7 +397,7 @@ resource "aws_route53_record" "cognito_mail_from_mx" {
   records = ["10 feedback-smtp.${var.aws_region}.amazonses.com"]
 }
 resource "aws_route53_record" "cognito_mail_from_spf" {
-  count   = var.enable_branded_cognito_email ? 1 : 0
+  count   = var.enable_ses_sending_domain ? 1 : 0
   zone_id = data.aws_route53_zone.branded_email[0].zone_id
   name    = aws_ses_domain_mail_from.cognito[0].mail_from_domain
   type    = "TXT"
@@ -399,7 +405,7 @@ resource "aws_route53_record" "cognito_mail_from_spf" {
   records = ["v=spf1 include:amazonses.com ~all"]
 }
 resource "aws_route53_record" "cognito_dkim" {
-  count   = var.enable_branded_cognito_email ? 3 : 0
+  count   = var.enable_ses_sending_domain ? 3 : 0
   zone_id = data.aws_route53_zone.branded_email[0].zone_id
   name    = "${aws_ses_domain_dkim.cognito[0].dkim_tokens[count.index]}._domainkey.${var.public_domain_name}"
   type    = "CNAME"
@@ -407,7 +413,7 @@ resource "aws_route53_record" "cognito_dkim" {
   records = ["${aws_ses_domain_dkim.cognito[0].dkim_tokens[count.index]}.dkim.amazonses.com"]
 }
 resource "aws_route53_record" "cognito_dmarc" {
-  count   = var.enable_branded_cognito_email ? 1 : 0
+  count   = var.enable_ses_sending_domain ? 1 : 0
   zone_id = data.aws_route53_zone.branded_email[0].zone_id
   name    = "_dmarc.${var.public_domain_name}"
   type    = "TXT"
