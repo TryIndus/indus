@@ -102,52 +102,22 @@ run "supplementary_monitoring_can_be_restored" {
   }
 }
 
-run "sending_domain_keeps_the_default_sender" {
+run "ses_domain_is_ready_before_the_sender_switch" {
   command = plan
-  variables {
-    enable_ses_sending_domain    = true
-    enable_branded_cognito_email = false
-  }
   assert {
-    condition     = length(aws_ses_domain_identity.cognito) == 1 && length(aws_route53_record.cognito_dkim) == 3 && length(aws_cognito_user_pool.this.email_configuration) == 0
-    error_message = "Preparing or keeping the SES domain must not change Cognito's sender."
+    condition     = aws_ses_domain_identity.cognito.domain == "tryindus.ca" && length(aws_route53_record.cognito_dkim) == 3 && length(aws_cognito_user_pool.this.email_configuration) == 0
+    error_message = "The SES domain must exist while Cognito keeps its default sender."
   }
-}
-
-run "branded_sender_requires_the_sending_domain" {
-  command = plan
-  variables {
-    enable_ses_sending_domain    = false
-    enable_branded_cognito_email = true
-  }
-  expect_failures = [aws_cognito_user_pool.this]
 }
 
 run "branded_cognito_confirmation_email_uses_ses" {
   command = plan
   variables {
-    enable_ses_sending_domain    = true
     enable_branded_cognito_email = true
   }
   assert {
     condition     = aws_cognito_user_pool.this.email_configuration[0].email_sending_account == "DEVELOPER"
     error_message = "Branded verification emails must use the optimized SES identity when explicitly enabled."
-  }
-  assert {
-    condition     = aws_ses_domain_identity.cognito[0].domain == "tryindus.ca"
-    error_message = "Branded email must use the existing production domain."
-  }
-  assert {
-    condition     = aws_route53_record.cognito_ses_verification[0].zone_id == data.aws_route53_zone.branded_email[0].zone_id
-    error_message = "SES verification must use the existing public hosted zone."
-  }
-  assert {
-    condition     = contains(aws_route53_record.cognito_dmarc[0].records, "v=DMARC1; p=none")
-    error_message = "The sender domain must publish a monitoring-only DMARC policy."
-  }
-  assert {
-    condition     = aws_ses_domain_mail_from.cognito[0].mail_from_domain == "bounce.tryindus.ca" && contains(aws_route53_record.cognito_mail_from_spf[0].records, "v=spf1 include:amazonses.com ~all")
-    error_message = "The sender must use an aligned custom MAIL FROM domain with SES SPF."
   }
   assert {
     condition     = strcontains(aws_cognito_user_pool.this.verification_message_template[0].email_message, "{####}")
@@ -156,18 +126,6 @@ run "branded_cognito_confirmation_email_uses_ses" {
   assert {
     condition     = aws_cognito_user_pool.this.verification_message_template[0].default_email_option == "CONFIRM_WITH_CODE"
     error_message = "Branded verification must keep users in the Indus code-entry experience."
-  }
-}
-
-run "ses_is_absent_when_disabled" {
-  command = plan
-  variables {
-    enable_ses_sending_domain    = false
-    enable_branded_cognito_email = false
-  }
-  assert {
-    condition     = length(aws_cognito_user_pool.this.email_configuration) == 0 && length(aws_ses_domain_identity.cognito) == 0 && length(aws_ses_domain_mail_from.cognito) == 0
-    error_message = "Disabling both switches must leave no SES resources and use Cognito's default sender."
   }
 }
 

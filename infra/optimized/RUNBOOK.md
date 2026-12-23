@@ -68,14 +68,10 @@ Kafka or ElastiCache IAM settings here. To rotate secrets, update Secrets
 Manager and restart the optimized systemd service; startup refreshes the
 root-owned files under `/run/indus-optimized`.
 
-The Cognito pool has its own users and issuer; MFA is off. Two tracked switches
-in `terraform/environment/production-email.auto.tfvars` control email and
-override private variables. `enable_ses_sending_domain` creates the SES identity
-and DNS records in the existing `tryindus.ca` zone without changing the sender.
-`enable_branded_cognito_email` moves Cognito to that domain; `apply` refuses the
-switch until SES production access, DKIM, and MAIL FROM are ready. Update the
-bootstrap Terraform role before the first email apply. See the
-[email runbook](../../docs/runbooks/cognito-email.md).
+The Cognito pool has its own users and issuer; MFA is off. Terraform keeps an SES
+identity for `tryindus.ca` ready, and `enable_branded_cognito_email` selects
+whether Cognito sends from it. See the
+[email runbook](../../docs/runbooks/cognito-email.md) for the rollout.
 
 ## Publish and deploy
 

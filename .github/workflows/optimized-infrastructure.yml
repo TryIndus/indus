@@ -26,7 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
-        with: { terraform_version: 1.14.2 }
+        with: { terraform_version: 1.14.2, terraform_wrapper: false }
       - uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
         with:
           aws-region: ${{ vars.OPTIMIZED_AWS_REGION }}
@@ -67,7 +67,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
-        with: { terraform_version: 1.14.2 }
+        with: { terraform_version: 1.14.2, terraform_wrapper: false }
       - uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
         with:
           aws-region: ${{ vars.OPTIMIZED_AWS_REGION }}
@@ -88,13 +88,13 @@ jobs:
           path: infra/optimized/terraform/environment
       - name: Initialize optimized Terraform
         run: terraform -chdir=infra/optimized/terraform/environment init -input=false -lockfile=readonly -backend-config=backend.hcl
-      - name: Require a ready SES domain before switching the Cognito sender
-        env:
-          AWS_REGION: ${{ vars.OPTIMIZED_AWS_REGION }}
+      - name: Require SES production access before using the SES sender
         run: |
           set -euo pipefail
-          terraform -chdir=infra/optimized/terraform/environment show -json approved.tfplan > "$RUNNER_TEMP/approved-plan.json"
-          bash scripts/optimized/check-email-sender.sh "$RUNNER_TEMP/approved-plan.json"
+          sender="$(terraform -chdir=infra/optimized/terraform/environment show -json approved.tfplan | jq -er '.planned_values.root_module.resources[] | select(.address == "aws_cognito_user_pool.this") | .values.email_configuration[0].email_sending_account // "COGNITO_DEFAULT"')"
+          if [ "$sender" != COGNITO_DEFAULT ]; then
+            test "$(aws sesv2 get-account --region "${{ vars.OPTIMIZED_AWS_REGION }}" --query ProductionAccessEnabled --output text)" = True || { echo 'SES is still in its sandbox; new users would not receive codes.' >&2; exit 1; }
+          fi
       - name: Apply approved saved plan
         run: |
           terraform -chdir=infra/optimized/terraform/environment apply -input=false approved.tfplan

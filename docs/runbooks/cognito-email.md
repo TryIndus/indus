@@ -6,34 +6,17 @@ The Cognito app client has user-existence protection enabled. Cognito can return
 
 Cognito's verification template accepts one email body and does not expose a separate plain-text alternative. Keep the HTML readable without images and validate it in common mail clients before enabling the branded sender.
 
-## Why SES
+## Roll out the SES sender
 
-Cognito's default sender needs no setup but uses a shared address, has a low fixed daily quota, and gives no control over reputation or suppression. AWS does not recommend it for production volume. SES sends from `tryindus.ca`, is supported by Cognito directly, and adds no code to the signup path.
+Cognito's default sender works without setup, but it uses a shared address and a low daily quota. SES sends from `notifications@tryindus.ca` and needs AWS approval first.
 
-If AWS refuses SES production access, the alternative is Cognito's custom email sender trigger: a Lambda function that decrypts each code and sends it through another provider. It needs a KMS key, a provider credential, and monitoring, because a failure there stops signup. Do not build it while the SES request is open.
+1. **Set up the domain.** Apply the bootstrap Terraform locally so the workflow role gains its SES permissions, then dispatch `optimized-infrastructure` with `apply`. This publishes the SES ownership, DKIM, and DMARC records. Cognito keeps its default sender.
+2. **Get production access.** Reply to the SES request in AWS Support Center (`us-east-1`), reopening it if AWS closed it. Give the site URL, what is sent (signup and password-recovery codes only), an estimated volume, that recipients enter their own address, how bounces and complaints are suppressed, and a sample with a made-up code. Claim only controls you have checked in the account.
+3. **Switch the sender.** Set `enable_branded_cognito_email = true` in `infra/optimized/terraform/environment/production-email.auto.tfvars`, merge, and dispatch `apply`. The workflow refuses while SES is in its sandbox, because new users would not receive codes.
+4. **Test it.** Sign up and reset a password with a mailbox that is not verified in SES. Check that both codes arrive outside spam, that DKIM and DMARC pass in the headers, and that the new account can sign in.
 
-## Enable the branded sender
+If AWS refuses production access, the fallback is Cognito's custom email sender trigger, which sends codes through another provider from a Lambda function.
 
-`production-email.auto.tfvars` holds two switches for the optimized profile and overrides the private `terraform.tfvars`. Each stage is a reviewed change to that file followed by an approved `apply`.
+## Roll back
 
-1. **Prepare the domain** (`enable_ses_sending_domain = true`). Update the optimized bootstrap Terraform role first. The apply creates the SES identity and publishes ownership, DKIM, monitoring-only DMARC, and custom MAIL FROM records in the existing public Route 53 zone. Cognito keeps its default sender. Check the result with `aws ses get-identity-verification-attributes`, `get-identity-dkim-attributes`, and `get-identity-mail-from-domain-attributes`, each with `--identities tryindus.ca --region us-east-1`.
-2. **Get SES production access** in `us-east-1`, using the verified domain. Until then SES delivers only to verified addresses, so switching would stop codes reaching new users. Check that `aws sesv2 get-account --region us-east-1 --query ProductionAccessEnabled --output text` returns `True`.
-3. **Switch the sender** (`enable_branded_cognito_email = true`). The workflow rejects this plan unless production access, DKIM, and MAIL FROM are all ready. The pool then sends the HTML code template from `Indus <notifications@tryindus.ca>`.
-
-After deployment, complete signup, wrong-code, expired-code, resend, unconfirmed sign-in, and password-reset checks with a real mailbox that is not an SES verified identity. Check delivery time, inbox and spam placement, sender domain, and the email layout in desktop and mobile clients. Inspect the received message headers: SPF should pass for `bounce.tryindus.ca`, DKIM should pass for `tryindus.ca`, and DMARC should pass for the visible From domain. Confirm Rails accepts the account after verification. Authentication improves deliverability but does not guarantee inbox placement; use recipient feedback and reputation data to investigate any remaining spam classification.
-
-## Production-access support review
-
-Reply through AWS Support Center, not the notification email's no-reply address. If AWS closes the case while waiting for information, reopen it and provide the requested details together:
-
-- Application URL, transactional signup-confirmation and password-recovery use cases, and an initial sending-volume estimate clearly identified as an estimate.
-- Recipient source: users entering their own address during signup or requesting account recovery. These flows do not require a marketing mailing list.
-- The actual bounce and complaint controls, checked in the target account and region. Inspect `aws sesv2 get-account --region us-east-1` for sending status, production access, and account-level suppression settings. Do not claim SNS notifications, alarms, or automated remediation exist unless verified.
-- A sample matching `infra/optimized/terraform/environment/templates/cognito-verification.html`, with an illustrative code rather than a real account code.
-- Identity verification status from `aws sesv2 get-email-identity --email-identity tryindus.ca --region us-east-1`. Distinguish a verified temporary email identity from domain, DKIM, and MAIL FROM verification.
-
-Before switching Cognito, confirm suppression covers both hard bounces and complaints and establish who monitors SES reputation and handles delivery incidents. Stop sending to affected recipients and investigate elevated bounce or complaint rates. Keep the sender switch blocked until the production-access and domain-authentication preflight succeeds; a submitted support reply is not approval.
-
-## Recovery
-
-If branded delivery fails, set `enable_branded_cognito_email = false` in `production-email.auto.tfvars`, review the plan, and apply through the optimized workflow. Leave `enable_ses_sending_domain` on so the verified domain and its DNS records survive the rollback. This returns Cognito to its default sender and template without changing existing account states. Users with an unconfirmed account can request a new code from the Indus sign-in screen. Do not manually mark email addresses verified merely to bypass a delivery problem; Rails requires a verified email for API access.
+Set `enable_branded_cognito_email = false` in the same file and apply. Cognito returns to its default sender; the domain records stay. Users with an unconfirmed account can request a new code from the sign-in screen. Do not manually mark email addresses verified to bypass a delivery problem; Rails requires a verified email for API access.
