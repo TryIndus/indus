@@ -67,14 +67,9 @@ variable "tags" {
 variable "cognito_callback_urls" { type = list(string) }
 variable "cognito_logout_urls" { type = list(string) }
 variable "enable_branded_cognito_email" {
-  type    = bool
-  default = false
-}
-variable "branded_email_zone_id" {
-  type        = string
-  default     = null
-  nullable    = true
-  description = "Existing Route 53 hosted-zone ID for branded Cognito email DNS records. Required only when branded email is enabled."
+  type        = bool
+  description = "Send Cognito codes from the SES domain. Requires SES production access."
+  default     = false
 }
 variable "ecr_repository_arns" {
   type        = map(string)
