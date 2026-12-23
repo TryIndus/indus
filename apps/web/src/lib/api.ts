@@ -6,6 +6,9 @@ export class ApiError extends Error {
   constructor(message: string, status: number, requestId?: string) { super(message); this.status = status; this.requestId = requestId }
 }
 
+export function isMissing(error: unknown): boolean { return error instanceof ApiError && (error.status === 400 || error.status === 404) }
+export function retryTransient(failures: number, error: unknown): boolean { return failures < 1 && !isMissing(error) }
+
 export interface ApiClient {
   get<T>(path: string, schema: ZodType<T>, signal?: AbortSignal): Promise<T>
   mutate<T>(path: string, method: 'POST' | 'PATCH' | 'DELETE', body: unknown, schema: ZodType<T>, idempotencyKey: string, signal?: AbortSignal): Promise<T>
@@ -29,8 +32,8 @@ export function createApiClient(baseUrl: string, token: () => Promise<string | n
 }
 
 export const marketSummarySchema = z.object({
-  indices: z.array(z.object({ symbol: z.string(), price: z.number(), changePercent: z.number() })),
-  watchlist: z.array(z.object({ symbol: z.string(), name: z.string(), price: z.number(), changePercent: z.number() })),
+  indices: z.array(z.object({ symbol: z.string(), price: z.number(), changePercent: z.number(), currency: z.string().length(3).optional() })),
+  watchlist: z.array(z.object({ symbol: z.string(), name: z.string(), price: z.number(), changePercent: z.number(), currency: z.string().length(3).optional() })),
 })
 export type MarketSummary = z.infer<typeof marketSummarySchema>
 
@@ -43,6 +46,7 @@ export const favoritePageSchema = page(favoriteSchema)
 export const portfolioSchema = z.object({ id: z.string().uuid(), name: z.string(), base_currency: z.string().length(3), created_at: dateTime, updated_at: dateTime })
 export const portfolioPageSchema = page(portfolioSchema)
 export const reportSchema = z.object({ id: z.string().uuid(), symbol: z.string(), portfolio_id: z.string().uuid().nullable().optional(), title: z.string(), status: z.enum(['queued', 'generating', 'completed', 'failed', 'cancelled']), failure_code: z.string().nullable().optional(), created_at: dateTime, updated_at: dateTime })
+export const reportDetailSchema = reportSchema.extend({ summary: z.string().nullable().optional(), content: z.string().nullable().optional(), sources: z.array(z.object({ label: z.string(), uri: z.string().optional(), as_of: dateTime })).optional() })
 export const reportPageSchema = page(reportSchema)
 export type Report = z.infer<typeof reportSchema>
 export type ReportPage = z.infer<typeof reportPageSchema>

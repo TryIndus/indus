@@ -1,7 +1,8 @@
 import { useQuery } from '@tanstack/react-query'
 import { ChartNoAxesCombined } from 'lucide-react'
 import { useAppContext } from '../app-context'
-import { marketHistorySchema } from '../lib/api'
+import { marketHistorySchema, retryTransient } from '../lib/api'
+import { money } from '../lib/format'
 
 const width = 900
 const height = 300
@@ -12,7 +13,7 @@ export function PriceHistoryCard({ symbol }: { symbol: string }) {
   const history = useQuery({
     queryKey: ['market-history', symbol],
     queryFn: ({ signal }) => api.get(`/v1/market/history/${encodeURIComponent(symbol)}`, marketHistorySchema, signal),
-    retry: 1,
+    retry: retryTransient,
   })
 
   if (history.isPending) return <section className="card h-[24rem] animate-pulse" aria-label={`Loading ${symbol} price history`} />
@@ -21,7 +22,7 @@ export function PriceHistoryCard({ symbol }: { symbol: string }) {
   const closes = history.data.points.map(point => point.close)
   const low = Math.min(...closes)
   const high = Math.max(...closes)
-  const span = Math.max(high - low, 1)
+  const span = high - low || 1
   const coordinates = history.data.points.map((point, index) => ({
     x: inset + (index / Math.max(history.data.points.length - 1, 1)) * (width - inset * 2),
     y: inset + ((high - point.close) / span) * (height - inset * 2),
@@ -45,8 +46,4 @@ export function PriceHistoryCard({ symbol }: { symbol: string }) {
     </svg>
     <div className="muted mt-2 flex justify-between text-xs"><span>{new Date(first.timestamp).toLocaleDateString()}</span><span>Low {money(low, history.data.currency)} · High {money(high, history.data.currency)}</span><span>{new Date(last.timestamp).toLocaleDateString()}</span></div>
   </section>
-}
-
-function money(value: number, currency: string) {
-  return new Intl.NumberFormat('en-US', { style: 'currency', currency }).format(value)
 }

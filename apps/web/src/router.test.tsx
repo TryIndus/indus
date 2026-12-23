@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AppContextProvider } from './app-context'
 import type { AppContext } from './lib/context'
+import { ApiError } from './lib/api'
 import { unavailableMarketStream } from './lib/market-stream'
 import { makeRouter } from './router'
 import type { AuthAdapter } from './lib/auth'
@@ -417,6 +418,85 @@ describe('application routing', () => {
     expect(screen.getByLabelText('Email')).toBeVisible()
     expect(screen.getByLabelText('Password')).toBeVisible()
     expect(screen.queryByText(/Google|SSO/i)).not.toBeInTheDocument()
+  })
+
+  it.each(['/company/AAPL', '/company/BTC%2FUSD', '/reports'])('returns to %s after sign-in', async path => {
+    const router = await renderPath(path, false)
+    await waitFor(() => expect(router.state.location.pathname).toBe('/auth'))
+    fireEvent.change(await screen.findByLabelText('Email'), { target: { value: 'user@example.test' } })
+    fireEvent.change(screen.getByLabelText(/^Password/), { target: { value: 'Password123!Secure' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }))
+    await waitFor(() => expect(router.state.location.pathname).toBe(path))
+  })
+
+  it('sends a signed-in user to the requested page but never off-site', async () => {
+    const router = await renderPath('/auth?redirect=%2Fcompany%2FAAPL', true)
+    expect(router.state.location.pathname).toBe('/company/AAPL')
+    cleanupView()
+    const external = await renderPath('/auth?redirect=%2F%2Fevil.test', true)
+    expect(external.state.location.pathname).toBe('/dashboard')
+  })
+
+  it('drops cached account data on sign out', async () => {
+    const value = context(true)
+    const router = makeRouter(value, createMemoryHistory({ initialEntries: ['/favorites'] }))
+    render(<AppContextProvider value={value}><QueryClientProvider client={value.queryClient}><RouterProvider router={router} /></QueryClientProvider></AppContextProvider>)
+    await screen.findByText('No favorites yet')
+    expect(value.queryClient.getQueryData(['favorites'])).toBeDefined()
+    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }))
+    await waitFor(() => expect(router.state.location.pathname).toBe('/auth'))
+    await waitFor(() => expect(value.queryClient.getQueryData(['favorites'])).toBeUndefined())
+  })
+
+  it('explains an unknown symbol instead of reporting an outage', async () => {
+    const resolver = vi.fn((path: string) => { if (path.startsWith('/v1/fundamentals/')) throw new ApiError('missing', 404); return responseFor(path) })
+    await renderPath('/company/ZZZZ', true, resolver)
+    expect(await screen.findByRole('heading', { name: 'No data for ZZZZ' })).toBeVisible()
+    expect(resolver).toHaveBeenCalledTimes(1)
+  })
+
+  it('formats quotes and statements in their own currencies', async () => {
+    await renderPath('/company/TSM', true, path => path.startsWith('/v1/fundamentals/')
+      ? { symbol: 'TSM', as_of: now, source: 'yahoo', metrics: { regularMarketPrice: 256.16, currency: 'CAD', revenue_ttm: 4_900_000_000_000, financialCurrency: 'TWD', total_debt: 5, current_ratio: 2 } }
+      : responseFor(path))
+    expect((await screen.findAllByText('CA$256.16')).length).toBeGreaterThan(0)
+    expect(screen.getByText('NT$4.9T')).toBeVisible()
+    expect(screen.queryByText('financialCurrency')).not.toBeInTheDocument()
+    expect(screen.getByText(/balance sheet shows NT\$5 in total debt and a current ratio of 2\.00×\./)).toBeVisible()
+  })
+
+  it('opens a completed report and explains a failed one', async () => {
+    const id = '00000000-0000-4000-8000-000000000009'
+    const report = { id, symbol: 'AAPL', title: 'Apple research', status: 'completed', created_at: now, updated_at: now }
+    const detail = { ...report, summary: 'Margins held.', content: 'Full analysis.', sources: [{ label: 'yahoo:spark:AAPL', as_of: now }] }
+    await renderPath('/reports', true, path => path.startsWith('/v1/reports?') ? { next_cursor: null, items: [report] } : detail)
+    fireEvent.click(await screen.findByRole('link', { name: /Apple research/ }))
+    expect(await screen.findByText('Full analysis.')).toBeVisible()
+    expect(screen.getByText('Margins held.')).toBeVisible()
+    cleanupView()
+    await renderPath(`/reports/${id}`, true, () => ({ ...report, status: 'failed', failure_code: 'internal_detail' }))
+    expect(await screen.findByText('This report could not be generated')).toBeVisible()
+    expect(screen.queryByText(/internal_detail/)).not.toBeInTheDocument()
+  })
+
+  it('saves slash-delimited favorites as crypto and explains duplicates', async () => {
+    const mutation = vi.fn(async () => { throw new ApiError('conflict', 409) })
+    await renderPath('/favorites', true, undefined, mutation)
+    await screen.findByText('No favorites yet')
+    fireEvent.change(screen.getByLabelText('Symbol'), { target: { value: 'btc/usd' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Add' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('already in your favorites')
+    expect(mutation).toHaveBeenCalledWith('/v1/favorites', 'POST', { symbol: 'BTC/USD', instrument_type: 'crypto' }, expect.any(String))
+  })
+
+  it('lets the display name be cleared and retyped', async () => {
+    await renderPath('/settings', true, undefined, (_path, _method, body) => ({ ...responseFor('/v1/me') as object, ...body as object }))
+    const input = await screen.findByLabelText('Display name')
+    fireEvent.change(input, { target: { value: '' } })
+    expect(input).toHaveValue('')
+    fireEvent.change(input, { target: { value: 'New Name' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+    expect(await screen.findByText('Settings saved.')).toBeVisible()
   })
 
   it('renders a stable not-found boundary', async () => {

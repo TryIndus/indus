@@ -1,7 +1,8 @@
 import { ArrowLeft, ArrowRight, Eye, EyeOff, Loader2, Lock, Mail, ShieldCheck } from 'lucide-react'
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { useNavigate } from '@tanstack/react-router'
+import { useRouter, useSearch } from '@tanstack/react-router'
 import { useAppContext } from '../app-context'
+import { safeRedirect } from '../lib/redirect'
 
 type Mode = 'signin' | 'signup' | 'confirm' | 'forgot' | 'reset'
 type PendingMode = Extract<Mode, 'confirm' | 'reset'>
@@ -58,8 +59,9 @@ function authErrorMessage(cause: unknown, mode: Mode): string {
 }
 
 export function AuthPage() {
-  const { auth } = useAppContext()
-  const navigate = useNavigate()
+  const { auth, queryClient } = useAppContext()
+  const router = useRouter()
+  const { redirect } = useSearch({ from: '/auth' })
   const [initialFlow] = useState(readPendingFlow)
   const [mode, setMode] = useState<Mode>(initialFlow?.mode ?? 'signin')
   const [email, setEmail] = useState(initialFlow?.email ?? '')
@@ -129,7 +131,8 @@ export function AuthPage() {
     await auth.passwordSignIn(email, password)
     setPassword('')
     rememberPendingFlow(null, email)
-    await navigate({ to: '/dashboard', replace: true })
+    queryClient.clear()
+    await router.navigate({ href: safeRedirect(redirect), replace: true })
   }
 
   const resendCode = () => {

@@ -220,7 +220,7 @@ export function LandingPage() {
 								asChild
 								className="h-12 rounded-full px-7 text-sm"
 							>
-								<Link href="/auth">
+								<Link href="/auth?redirect=%2Fcompany%2FAAPL">
 									Explore an example
 									<ChevronRight className="size-4" />
 								</Link>

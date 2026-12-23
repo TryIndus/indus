@@ -43,14 +43,15 @@ test.describe('Chromium full-stack journeys', () => {
     await expect(page).toHaveURL(/\/auth(?:\?.*)?$/)
     await expect(page.getByRole('heading', { name: 'Continue your research.' })).toBeVisible()
 
-    const summary = page.waitForResponse(response =>
-      response.url() === `${apiUrl}/v1/market/summary` && response.request().method() === 'GET')
     await page.getByLabel('Email').fill('investor@example.test')
     await page.locator('input[autocomplete="current-password"]').fill('Password123!Secure')
     await page.getByRole('button', { name: 'Sign in' }).click()
 
+    await expect(page).toHaveURL(/\/reports$/)
+    const summary = page.waitForResponse(response =>
+      response.url() === `${apiUrl}/v1/market/summary` && response.request().method() === 'GET')
+    await page.getByRole('link', { name: 'Dashboard' }).click()
     expect((await summary).status()).toBe(200)
-    await expect(page).toHaveURL(/\/dashboard$/)
     await expect(page.getByRole('heading', { name: 'Company research' })).toBeVisible()
     await expect(page.getByText('SPY', { exact: true })).toBeVisible()
 
@@ -160,6 +161,9 @@ test.describe('Chromium full-stack journeys', () => {
     await page.reload()
     await expect(page.getByText('cancelled', { exact: true })).toBeVisible()
     await expect(page.getByRole('button', { name: 'Cancel' })).toHaveCount(0)
+
+    await page.getByRole('link', { name: /AAPL research report/ }).click()
+    await expect(page.getByText('This report was cancelled')).toBeVisible()
   })
 
   test('searches equities and slash-delimited crypto through the Rails provider boundary', async ({ context, page }) => {
@@ -176,6 +180,9 @@ test.describe('Chromium full-stack journeys', () => {
     await bitcoin.click()
     await expect(page.getByRole('heading', { name: 'BTC/USD' })).toBeVisible()
     await expect(page.getByRole('img', { name: 'BTC/USD one-year closing price chart' })).toBeVisible()
+
+    await page.goto('/company/BRK.B')
+    await expect(page.getByText('BRK.B Holdings', { exact: true })).toBeVisible()
   })
 
   test('keeps unauthenticated and cross-tenant Rails boundaries closed', async ({ request }) => {
