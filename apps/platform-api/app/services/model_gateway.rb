@@ -129,6 +129,16 @@ class ModelGateway
         message: { type: "object", required: %w[role content], properties: {
           role: { type: "string", enum: [ "assistant" ] }, content: { type: "string", minLength: 1, maxLength: 10_000 } } },
         sources: sources } }
+    when "research_report"
+      allowed = input.fetch(:evidence)
+      { type: "object", required: %w[summary content claims], properties: {
+        summary: { type: "string", minLength: 1, maxLength: 10_000 }, content: { type: "string", minLength: 1 },
+        claims: { type: "array", minItems: 1, maxItems: 50, items: { type: "object", required: %w[text sources as_of],
+          properties: { text: { type: "string", minLength: 1, maxLength: 5_000 },
+            sources: { type: "array", minItems: 1, maxItems: 10,
+              items: { type: "string", enum: allowed.map { |source| source.fetch("source_id") }.uniq } },
+            as_of: { type: "string", format: "date-time",
+              enum: allowed.map { |source| source.fetch("as_of") }.uniq } } } } } }
     end
   end
 

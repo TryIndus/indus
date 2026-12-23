@@ -121,6 +121,26 @@ RSpec.describe ModelGateway do
     expect(execution.prompt_version).to eq("v1")
   end
 
+  it "gives the provider the report schema it is validated against" do
+    captured = nil
+    as_of = "2026-08-05T12:00:00Z"
+    payload = { summary: "Summary", content: "Content", claims: [ { text: "Claim",
+      sources: [ "fundamentals:fixture:AAPL" ], as_of: as_of } ] }
+    allow(adapter).to receive(:generate) do |**arguments|
+      captured = arguments
+      ModelResult.new(text: payload.to_json, model: "fixture", usage: {})
+    end
+
+    gateway.execute(task: "research_report", input: { symbol: "AAPL",
+      evidence: [ { "source_id" => "fundamentals:fixture:AAPL", "as_of" => as_of, "data" => {} } ] })
+
+    schema = captured.fetch(:response_schema)
+    expect(schema.fetch(:required)).to contain_exactly("summary", "content", "claims")
+    claim = schema.dig(:properties, :claims, :items, :properties)
+    expect(claim.dig(:sources, :items, :enum)).to eq([ "fundamentals:fixture:AAPL" ])
+    expect(claim.dig(:as_of, :enum)).to eq([ as_of ])
+  end
+
   it "rejects report claims without citations or with invented source IDs" do
     input = { symbol: "AAPL", evidence: [ { "source_id" => "fundamentals:fixture:AAPL",
       "as_of" => "2026-08-05T12:00:00Z", "data" => {} } ] }

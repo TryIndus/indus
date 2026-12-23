@@ -4,6 +4,10 @@ module Models
   class GeminiAdapter
     DEFAULT_MODEL = "gemini-3.8-flash".freeze
 
+    DEFAULT_OUTPUT_TOKENS = 2048
+    # A full report does not fit in the default budget and would be cut off mid-JSON.
+    OUTPUT_TOKENS = { "research_report" => 8192 }.freeze
+
     def self.from_env
       new(api_key: ENV.fetch("GEMINI_API_KEY"), model: ENV.fetch("GEMINI_MODEL", DEFAULT_MODEL))
     rescue KeyError
@@ -19,7 +23,7 @@ module Models
     def generate(prompt:, purpose:, response_schema: nil)
       uri = URI("https://generativelanguage.googleapis.com/v1beta/models/#{@model}:generateContent")
       request = Net::HTTP::Post.new(uri, { "Content-Type" => "application/json", "x-goog-api-key" => @api_key })
-      generation_config = { maxOutputTokens: 2048, responseMimeType: "application/json",
+      generation_config = { maxOutputTokens: OUTPUT_TOKENS.fetch(purpose, DEFAULT_OUTPUT_TOKENS), responseMimeType: "application/json",
         thinkingConfig: { thinkingLevel: "low" } }
       generation_config[:responseSchema] = response_schema if response_schema
       request.body = { system_instruction: { parts: [ { text: system_instruction(purpose) } ] },
