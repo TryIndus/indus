@@ -15,8 +15,15 @@ class ModelGateway
       uri: { type: "string" }, as_of: { type: "string", format: "date-time" }
     }
   }.freeze
+  SIGNALS = %w[positive caution negative neutral].freeze
+  METRIC_INSTRUCTIONS = "For each requested metric, write one or two compact plain-language sentences under 420 " \
+    "characters. Say what the supplied value shows, connect it to another supplied metric, and note the main limitation " \
+    "of reading it alone. Margins are fractions (0.25 means 25%); current_ratio and debt_to_equity are multiples. Write " \
+    "large amounts compactly and never print raw field names. Never invent industry averages, peers, trends, causes, or " \
+    "forecasts. Set signal to positive, caution, or negative only when the supplied metrics support it; otherwise use " \
+    "neutral.".freeze
   TASKS = {
-    "metric_explanations" => { prompt_version: "v2", evidence: %w[fundamentals] },
+    "metric_explanations" => { prompt_version: "v3", evidence: %w[fundamentals], instructions: METRIC_INSTRUCTIONS },
     "financial_chat" => { prompt_version: "v2", evidence: %w[fundamentals portfolio] },
     "research_report" => { prompt_version: "v1", evidence: %w[fundamentals portfolio] }
   }.freeze
@@ -38,7 +45,7 @@ class ModelGateway
     definition = TASKS.fetch(task) { raise ArgumentError, "unknown model task" }
     prompt = { task: task, prompt_version: definition[:prompt_version], allowed_evidence: definition[:evidence],
       citation_policy: "Citations must exactly match a supplied evidence source; return no other citations.",
-      input: input, evidence: evidence.context }.to_json
+      instructions: definition[:instructions], input: input, evidence: evidence.context }.compact.to_json
     result = generate(prompt: prompt, purpose: task, response_schema: response_schema(task, input, evidence))
     payload = JSON.parse(result.text)
     validate_payload!(task, payload, input, evidence.citations)
@@ -58,7 +65,8 @@ class ModelGateway
       explanations = payload["explanations"]
       payload.keys == [ "explanations" ] && explanations.is_a?(Array) && explanations.length == input.fetch(:metrics).length &&
         explanations.all? do |item|
-          item.is_a?(Hash) && item.keys.sort == %w[explanation metric sources] &&
+          item.is_a?(Hash) && (item.keys - [ "signal" ]).sort == %w[explanation metric sources] &&
+            item.fetch("signal", "neutral").in?(SIGNALS) &&
             item["metric"].in?(input.fetch(:metrics)) && item["explanation"].to_s.length.between?(1, 5_000) &&
             valid_sources?(item["sources"], citations, required: citations.any?)
         end && explanations.pluck("metric").sort == input.fetch(:metrics).sort
@@ -122,8 +130,9 @@ class ModelGateway
     when "metric_explanations"
       { type: "object", required: [ "explanations" ], properties: { explanations: { type: "array",
         minItems: input.fetch(:metrics).length, maxItems: input.fetch(:metrics).length, items: { type: "object",
-          required: %w[metric explanation sources], properties: { metric: { type: "string", enum: input.fetch(:metrics) },
-            explanation: { type: "string", minLength: 1, maxLength: 5_000 }, sources: sources } } } } }
+          required: %w[metric explanation signal sources], properties: { metric: { type: "string", enum: input.fetch(:metrics) },
+            explanation: { type: "string", minLength: 1, maxLength: 5_000 },
+            signal: { type: "string", enum: SIGNALS }, sources: sources } } } } }
     when "financial_chat"
       { type: "object", required: %w[message sources], properties: {
         message: { type: "object", required: %w[role content], properties: {

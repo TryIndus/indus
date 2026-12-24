@@ -5,8 +5,8 @@ module Models
     DEFAULT_MODEL = "gemini-3.8-flash".freeze
 
     DEFAULT_OUTPUT_TOKENS = 2048
-    # A full report does not fit in the default budget and would be cut off mid-JSON.
-    OUTPUT_TOKENS = { "research_report" => 8192 }.freeze
+    # Reports and full metric batches do not fit in the default budget and would be cut off mid-JSON.
+    OUTPUT_TOKENS = { "research_report" => 8192, "metric_explanations" => 8192 }.freeze
 
     def self.from_env
       new(api_key: ENV.fetch("GEMINI_API_KEY"), model: ENV.fetch("GEMINI_MODEL", DEFAULT_MODEL))

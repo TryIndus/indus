@@ -60,19 +60,22 @@ if Rails.env.test? && ENV["E2E_TEST_BOUNDARY"] == "true"
     end.new
 
     history_provider = Class.new do
-      def fetch(symbol:)
+      def fetch(symbol:, range:, before: nil)
         normalized = symbol.to_s.upcase
         unless normalized.match?(/\A[A-Z0-9]+(?:[.\/-][A-Z0-9]+)?\z/) && normalized.length <= 20
           raise FundamentalsProvider::InvalidSymbol
         end
+        raise FundamentalsProvider::NotFound if before
 
         MarketHistory::Snapshot.new(
           symbol: normalized,
           currency: "USD",
-          points: [
-            { timestamp: "2026-01-02T21:00:00Z", close: 180.0 },
-            { timestamp: "2026-05-01T20:00:00Z", close: 192.5 },
-            { timestamp: "2026-09-01T20:00:00Z", close: 200.0 }
+          timezone: "America/New_York",
+          range: range,
+          bars: [
+            { timestamp: "2026-01-02T21:00:00Z", open: 178.0, high: 181.0, low: 177.5, close: 180.0, volume: 1_000 },
+            { timestamp: "2026-05-01T20:00:00Z", open: 190.0, high: 194.0, low: 189.0, close: 192.5, volume: 1_200 },
+            { timestamp: "2026-09-01T20:00:00Z", open: 198.0, high: 201.0, low: 197.0, close: 200.0, volume: 900 }
           ]
         )
       end
@@ -97,14 +100,20 @@ if Rails.env.test? && ENV["E2E_TEST_BOUNDARY"] == "true"
 
     model_gateway = Class.new do
       def execute(task:, input:, evidence:)
-        raise ArgumentError, "unsupported end-to-end model task" unless task == "financial_chat"
-
-        symbol = input[:symbol].presence || "The company"
+        payload = case task
+        when "financial_chat"
+          symbol = input[:symbol].presence || "The company"
+          { "message" => { "role" => "assistant", "content" => "#{symbol} has an evidence-backed research brief." },
+            "sources" => evidence.citations }
+        when "metric_explanations"
+          { "explanations" => input.fetch(:metrics).map do |metric|
+            { "metric" => metric, "explanation" => "An evidence-backed insight for #{input.fetch(:symbol)}.",
+              "signal" => "neutral", "sources" => evidence.citations }
+          end }
+        else raise ArgumentError, "unsupported end-to-end model task"
+        end
         ModelExecution.new(
-          payload: {
-            "message" => { "role" => "assistant", "content" => "#{symbol} has an evidence-backed research brief." },
-            "sources" => evidence.citations
-          },
+          payload: payload,
           model: "e2e-fixture",
           usage: { input_tokens: 20, output_tokens: 8 },
           task: task,
