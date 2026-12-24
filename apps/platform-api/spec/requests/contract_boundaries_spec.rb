@@ -91,16 +91,45 @@ RSpec.describe "OpenAPI product boundaries", type: :request do
       "metrics" => { "regularMarketPrice" => 200.0 })
   end
 
-  it "returns normalized historical closing prices" do
-    snapshot = MarketHistory::Snapshot.new(symbol: "AAPL", currency: "USD",
-      points: [ { timestamp: "2026-08-05T10:00:00Z", close: 200.0 } ])
-    provider = instance_double(MarketHistory::YahooAdapter, fetch: snapshot)
-    allow(MarketHistory::YahooAdapter).to receive(:new).and_return(provider)
+  describe "price history" do
+    let(:bar) { { timestamp: "2026-08-05T10:00:00Z", open: 198.0, high: 201.0, low: 197.5, close: 200.0, volume: 10 } }
+    let(:provider) do
+      instance_double(MarketHistory::YahooAdapter, fetch: MarketHistory::Snapshot.new(symbol: "AAPL", currency: "USD",
+        timezone: "America/New_York", range: "5d", bars: [ bar ]))
+    end
 
-    get "/v1/market/history/AAPL", headers: auth
+    before { allow(MarketHistory::YahooAdapter).to receive(:new).and_return(provider) }
 
-    expect(JSON.parse(response.body)).to eq("symbol" => "AAPL", "currency" => "USD", "range" => "1y",
-      "points" => [ { "timestamp" => "2026-08-05T10:00:00Z", "close" => 200.0 } ])
+    it "returns price bars for the requested range and pages back from a timestamp" do
+      get "/v1/market/bars/BTC%2FUSD", headers: auth
+      expect(provider).to have_received(:fetch).with(symbol: "BTC/USD", range: "1d", before: nil)
+
+      get "/v1/market/bars/AAPL?range=5d&before=2026-08-06T00:00:00Z", headers: auth
+      expect(provider).to have_received(:fetch)
+        .with(symbol: "AAPL", range: "5d", before: Time.iso8601("2026-08-06T00:00:00Z"))
+      expect(JSON.parse(response.body)).to eq("symbol" => "AAPL", "currency" => "USD",
+        "timezone" => "America/New_York", "range" => "5d", "bars" => [ bar.stringify_keys ])
+    end
+
+    it "rejects an unknown range or page timestamp before provider access" do
+      [ "range=10y", "range[]=1d", "before=yesterday" ].each do |query|
+        get "/v1/market/bars/AAPL?#{query}", headers: auth
+        expect(response).to have_http_status(:bad_request)
+      end
+      expect(provider).not_to have_received(:fetch)
+    end
+
+    it "requires authentication" do
+      get "/v1/market/bars/AAPL"
+      expect(response).to have_http_status(:unauthorized)
+      expect(provider).not_to have_received(:fetch)
+    end
+
+    it "keeps the original daily-close response for existing clients" do
+      get "/v1/market/history/AAPL", headers: auth
+      expect(JSON.parse(response.body)).to eq("symbol" => "AAPL", "currency" => "USD", "range" => "1y",
+        "points" => [ { "timestamp" => "2026-08-05T10:00:00Z", "close" => 200.0 } ])
+    end
   end
 
   it "returns a bounded instrument search page" do
