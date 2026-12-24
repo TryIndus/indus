@@ -386,12 +386,12 @@ resource "aws_route53_record" "cognito_dkim" {
 }
 # The Google provider is created in the Cognito console so its client secret stays out of Terraform state and plan artifacts.
 resource "aws_cognito_user_pool_client" "web" {
-  name                          = "web"
-  user_pool_id                  = aws_cognito_user_pool.this.id
-  generate_secret               = false
-  prevent_user_existence_errors = "ENABLED"
-  enable_token_revocation       = true
-  explicit_auth_flows           = ["ALLOW_REFRESH_TOKEN_AUTH", "ALLOW_USER_SRP_AUTH"]
+  name                                 = "web"
+  user_pool_id                         = aws_cognito_user_pool.this.id
+  generate_secret                      = false
+  prevent_user_existence_errors        = "ENABLED"
+  enable_token_revocation              = true
+  explicit_auth_flows                  = ["ALLOW_REFRESH_TOKEN_AUTH", "ALLOW_USER_SRP_AUTH"]
   supported_identity_providers         = ["COGNITO", "Google"]
   allowed_oauth_flows_user_pool_client = true
   allowed_oauth_flows                  = ["code"]
