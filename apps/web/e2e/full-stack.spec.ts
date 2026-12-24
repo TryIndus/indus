@@ -199,6 +199,8 @@ test.describe('Chromium full-stack journeys', () => {
     await expect(chart.getByText('$200.00')).toBeVisible()
     await page.getByRole('button', { name: /^AI insight: Market Cap/ }).click()
     await expect(page.getByText('An evidence-backed insight for BTC/USD.')).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(page.getByText('An evidence-backed insight for BTC/USD.')).toBeHidden()
 
     await page.goto('/company/BRK.B')
     await expect(page.getByText('BRK.B Holdings', { exact: true })).toBeVisible()
@@ -269,9 +271,12 @@ test.describe('Chromium full-stack journeys', () => {
   })
 
   test('has no serious accessibility violations on public and authenticated surfaces', async ({ context, page }) => {
-    await page.goto('/auth')
-    const publicResults = await new AxeBuilder({ page }).analyze()
-    expect(publicResults.violations.filter(item => ['serious', 'critical'].includes(item.impact ?? ''))).toEqual([])
+    for (const [path, heading] of [['/auth', 'Continue your research.'], ['/privacy', 'Privacy policy']] as const) {
+      await page.goto(path)
+      await expect(page.getByRole('heading', { name: heading })).toBeVisible()
+      const publicResults = await new AxeBuilder({ page }).analyze()
+      expect(publicResults.violations.filter(item => ['serious', 'critical'].includes(item.impact ?? ''))).toEqual([])
+    }
 
     await authenticate(context)
     await page.goto('/company/aapl')

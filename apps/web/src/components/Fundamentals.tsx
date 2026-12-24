@@ -87,13 +87,18 @@ function HoverCard({ label, trigger, onOpen, children }: { label: string; trigge
   const wrapper = useRef<HTMLDivElement>(null)
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined)
   const close = useCallback(() => { clearTimeout(timer.current); setPosition(null) }, [])
-  const open = () => {
-    clearTimeout(timer.current)
+  // Focusing or clicking a metric can scroll it into view, so an open card follows its trigger instead of closing.
+  const place = useCallback(() => {
     const box = button.current?.getBoundingClientRect()
-    if (!box || position) return
+    if (!box) return
     const width = Math.min(CARD_WIDTH, window.innerWidth - 24)
     const left = Math.max(12, Math.min(box.left + box.width / 2 - width / 2, window.innerWidth - width - 12))
     setPosition({ left, width, ...(box.bottom > window.innerHeight * 0.6 ? { bottom: window.innerHeight - box.top } : { top: box.bottom }) })
+  }, [])
+  const open = () => {
+    clearTimeout(timer.current)
+    if (position) return
+    place()
     onOpen?.()
   }
   const isOpen = position !== null
@@ -102,11 +107,11 @@ function HoverCard({ label, trigger, onOpen, children }: { label: string; trigge
     if (!isOpen) return
     const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') close() }
     const onPress = (event: PointerEvent) => { if (!wrapper.current?.contains(event.target as Node)) close() }
-    window.addEventListener('scroll', close, { passive: true })
+    window.addEventListener('scroll', place, { passive: true })
     window.addEventListener('keydown', onKey)
     window.addEventListener('pointerdown', onPress)
-    return () => { window.removeEventListener('scroll', close); window.removeEventListener('keydown', onKey); window.removeEventListener('pointerdown', onPress) }
-  }, [close, isOpen])
+    return () => { window.removeEventListener('scroll', place); window.removeEventListener('keydown', onKey); window.removeEventListener('pointerdown', onPress) }
+  }, [close, isOpen, place])
   return <div ref={wrapper} className="inline-block" onMouseEnter={() => { timer.current = setTimeout(open, HOVER_DELAY) }} onMouseLeave={close} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) close() }}>
     <button ref={button} type="button" aria-label={label} aria-expanded={isOpen} onClick={open} onFocus={open} className="cursor-help text-inherit underline decoration-border decoration-dotted decoration-2 underline-offset-4 hover:decoration-primary">{trigger}</button>
     {position && <div role="dialog" aria-label={label} style={position} className="fixed z-50 py-2 text-left font-normal"><div className="rounded-xl border border-border bg-card p-4 text-sm text-foreground shadow-2xl">{children}</div></div>}
