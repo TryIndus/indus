@@ -6,6 +6,7 @@ import { CompanyPage } from './CompanyPage'
 import { CryptoPage, DashboardPage, FavoritesPage, PortfoliosPage, ReportPage, ReportsPage, SearchPage, SettingsPage } from './pages'
 import { AuthPage } from './components/AuthPage'
 import { LandingPage } from './components/LandingPage'
+import { PrivacyPage } from './components/PrivacyPage'
 import { safeRedirect } from './lib/redirect'
 
 const rootRoute = createRootRouteWithContext<AppContext>()({ component: Outlet, notFoundComponent: () => <main className="grid min-h-screen place-items-center p-6 text-center"><div><p className="eyebrow">404</p><h1 className="mt-2 text-3xl font-semibold">Page not found</h1><a href="/dashboard" className="mt-5 inline-block text-primary">Return to dashboard</a></div></main> })
@@ -32,7 +33,8 @@ const reports = createRoute({ getParentRoute: () => protectedRoute, path: '/repo
 const report = createRoute({ getParentRoute: () => protectedRoute, path: '/reports/$reportId', component: ReportPage })
 const settings = createRoute({ getParentRoute: () => protectedRoute, path: '/settings', component: SettingsPage })
 const index = createRoute({ getParentRoute: () => rootRoute, path: '/', component: LandingPage })
-const routeTree = rootRoute.addChildren([index, authRoute, googleCallbackRoute, protectedRoute.addChildren([dashboard, search, company, crypto, favorites, portfolios, reports, report, settings])])
+const privacy = createRoute({ getParentRoute: () => rootRoute, path: '/privacy', component: PrivacyPage })
+const routeTree = rootRoute.addChildren([index, privacy, authRoute, googleCallbackRoute, protectedRoute.addChildren([dashboard, search, company, crypto, favorites, portfolios, reports, report, settings])])
 
 export function makeRouter(context: AppContext, history?: RouterHistory) { return createRouter({ routeTree, context, history, defaultPreload: 'intent', scrollRestoration: true }) }
 declare module '@tanstack/react-router' { interface Register { router: ReturnType<typeof makeRouter> } }

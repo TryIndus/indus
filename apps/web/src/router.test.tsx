@@ -64,6 +64,18 @@ describe('application routing', () => {
     expect(screen.getByRole('heading', { name: 'Research a company without switching tools.' })).toBeVisible()
   })
 
+  it('publishes the privacy policy and links it from the home and sign-in pages', async () => {
+    for (const path of ['/', '/auth']) {
+      await renderPath(path, false)
+      expect(await screen.findByRole('link', { name: 'Privacy policy' })).toHaveAttribute('href', '/privacy')
+      cleanup()
+    }
+    await renderPath('/privacy', false)
+    expect(await screen.findByRole('heading', { name: 'Privacy policy' })).toBeVisible()
+    expect(screen.getByRole('heading', { name: 'If you sign in with Google' })).toBeVisible()
+    expect(document.title).toBe('Privacy policy · Indus')
+  })
+
   it('redirects an anonymous user away from protected pages', async () => {
     const router = await renderPath('/reports', false)
     await waitFor(() => expect(router.state.location.pathname).toBe('/auth'))

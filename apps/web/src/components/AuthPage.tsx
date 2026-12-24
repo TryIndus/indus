@@ -213,6 +213,7 @@ export function AuthPage() {
         <button className="auth-submit" disabled={busy}>{busy ? <><Loader2 className="animate-spin" aria-hidden="true"/>{mode === 'signup' ? 'Creating account...' : mode === 'confirm' ? 'Confirming...' : mode === 'forgot' ? 'Sending code...' : mode === 'reset' ? 'Updating password...' : 'Signing in...'}</> : <>{button}<ArrowRight aria-hidden="true"/></>}</button>
       </form>
       <div className="auth-actions">{mode === 'signin' ? <><button type="button" disabled={busy} onClick={() => changeMode('forgot')}>Forgot password?</button><p>New to Indus? <button type="button" disabled={busy} onClick={() => changeMode('signup')}>Create an account</button></p><p>Still waiting to verify? <button type="button" disabled={busy} onClick={() => changeMode('confirm')}>Confirm your email</button></p>{auth.googleSignInAvailable && <button type="button" disabled={busy} onClick={() => changeMode('choose')}>Other sign-in options</button>}</> : <>{(mode === 'confirm' || mode === 'reset') && <p>Didn't get the code? <button type="button" onClick={resendCode} disabled={busy || resendSeconds > 0}>{resendSeconds > 0 ? `Resend in ${resendSeconds}s` : 'Send a new code'}</button></p>}<button type="button" disabled={busy} onClick={() => changeMode('signin')}>Back to sign in</button></>}</div></>}
+      <p className="auth-privacy"><a href="/privacy">Privacy policy</a></p>
     </div></main>
   </div>
 }
