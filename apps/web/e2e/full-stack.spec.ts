@@ -125,7 +125,7 @@ test.describe('Chromium full-stack journeys', () => {
     await page.getByRole('link', { name: /TSLA/ }).click()
     await expect(page.getByRole('heading', { name: 'TSLA' })).toBeVisible()
     await expect(page.getByText('Market Cap')).toBeVisible()
-    await expect(page.getByRole('img', { name: 'TSLA one-year closing price chart' })).toBeVisible()
+    await expect(page.getByRole('region', { name: 'TSLA price chart' })).toBeVisible()
     await expect(page.getByText(/TSLA Holdings is trading at/)).toBeVisible()
     const generated = page.waitForResponse(response =>
       response.url() === `${apiUrl}/v1/chat` && response.request().method() === 'POST')
@@ -134,7 +134,7 @@ test.describe('Chromium full-stack journeys', () => {
     expect(generatedResponse.status()).toBe(200)
     expect(generatedResponse.request().headers()['idempotency-key']).toMatch(/^[0-9a-f-]{36}$/)
     await expect(page.getByText('TSLA has an evidence-backed research brief.')).toBeVisible()
-    await expect(page.getByText(/Yahoo Finance quote \(TSLA\)/)).toBeVisible()
+    await expect(page.getByText(/^Sources?:/)).toHaveCount(0)
 
     await page.goto('/favorites')
     const deleted = page.waitForResponse(response =>
@@ -189,7 +189,14 @@ test.describe('Chromium full-stack journeys', () => {
     await expect(bitcoin).toBeVisible()
     await bitcoin.click()
     await expect(page.getByRole('heading', { name: 'BTC/USD' })).toBeVisible()
-    await expect(page.getByRole('img', { name: 'BTC/USD one-year closing price chart' })).toBeVisible()
+    const chart = page.getByRole('region', { name: 'BTC/USD price chart' })
+    await expect(chart.locator('canvas').first()).toBeVisible()
+    await expect(chart.getByText('$200.00')).toBeVisible()
+    await chart.getByRole('button', { name: '1Y' }).click()
+    await expect(chart.getByRole('button', { name: '1Y' })).toHaveAttribute('aria-pressed', 'true')
+    await expect(chart.getByText('$200.00')).toBeVisible()
+    await page.getByRole('button', { name: /^AI insight: Market Cap/ }).click()
+    await expect(page.getByText('An evidence-backed insight for BTC/USD.')).toBeVisible()
 
     await page.goto('/company/BRK.B')
     await expect(page.getByText('BRK.B Holdings', { exact: true })).toBeVisible()

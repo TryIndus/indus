@@ -1,14 +1,13 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useParams } from '@tanstack/react-router'
-import { ArrowUpRight, Search as SearchIcon, Sparkles } from 'lucide-react'
+import { ArrowUpRight, Search as SearchIcon } from 'lucide-react'
 import { useState } from 'react'
 import { z } from 'zod'
-import { ApiError, chatResponseSchema, favoritePageSchema, favoriteRequest, favoriteSchema, fundamentalsSchema, instrumentPageSchema, isMissing, marketSummarySchema, portfolioPageSchema, portfolioRequest, portfolioSchema, reportDetailSchema, reportPageSchema, reportRequest, reportSchema, retryTransient, userSchema, userUpdateRequest, type ReportPage } from './lib/api'
-import { currencyCode, money } from './lib/format'
+import { ApiError, favoritePageSchema, favoriteRequest, favoriteSchema, instrumentPageSchema, isMissing, marketSummarySchema, portfolioPageSchema, portfolioRequest, portfolioSchema, reportDetailSchema, reportPageSchema, reportRequest, reportSchema, retryTransient, userSchema, userUpdateRequest, type ReportPage } from './lib/api'
+import { money } from './lib/format'
 import { useAppContext } from './app-context'
 import { EmptyState, ErrorState, LoadingState, PageHeader } from './components/States'
 import { LivePriceCard } from './components/LivePrice'
-import { PriceHistoryCard } from './components/PriceHistory'
 
 export function DashboardPage() {
   const { api } = useAppContext(); const summary = useQuery({ queryKey: ['market-summary'], queryFn: ({ signal }) => api.get('/v1/market/summary', marketSummarySchema, signal), retry: 1 })
@@ -19,13 +18,6 @@ export function SearchPage() {
   const { api } = useAppContext(); const [term, setTerm] = useState(''); const [query, setQuery] = useState('')
   const results = useQuery({ queryKey: ['instrument-search', query], queryFn: ({ signal }) => api.get(`/v1/instruments/search?q=${encodeURIComponent(query)}&page_size=20`, instrumentPageSchema, signal), enabled: query.length > 0, retry: 1 })
   return <><PageHeader eyebrow="Discovery" title="Search markets">Find stocks and digital assets by ticker or company name.</PageHeader><form role="search" onSubmit={event => { event.preventDefault(); setQuery(term.trim()) }} className="card flex gap-3"><label className="sr-only" htmlFor="market-search">Search instruments</label><SearchIcon className="muted mt-2" /><input id="market-search" value={term} onChange={event => setTerm(event.target.value)} placeholder="Try AAPL or Bitcoin" className="w-full bg-transparent px-2 py-2" /><button className="rounded-lg bg-primary px-4 font-semibold text-primary-foreground">Search</button></form><div className="mt-4">{!query ? <EmptyState title="Start with a symbol" detail="Submit a ticker or company name to search the market catalog." /> : results.isPending ? <LoadingState label="Searching markets" /> : results.isError ? <ErrorState retry={() => results.refetch()} /> : results.data.items.length === 0 ? <EmptyState title="No matches" detail="Try a ticker symbol or a less specific company name." /> : <div className="grid gap-3">{results.data.items.map(item => <Link key={item.symbol} to="/company/$symbol" params={{ symbol: item.symbol }} className="card flex items-center justify-between"><span><b>{item.symbol}</b><span className="muted ml-3">{item.name} · {item.exchange ?? item.instrument_type}</span></span><ArrowUpRight /></Link>)}</div>}</div></>
-}
-
-export function CompanyPage() {
-  const { api } = useAppContext(); const { symbol } = useParams({ from: '/_protected/company/$symbol' }); const normalized = symbol.toUpperCase()
-  const fundamentals = useQuery({ queryKey: ['fundamentals', normalized], queryFn: ({ signal }) => api.get(`/v1/fundamentals/${encodeURIComponent(normalized)}`, fundamentalsSchema, signal), retry: retryTransient })
-  const brief = useMutation({ mutationFn: () => api.mutate('/v1/chat', 'POST', { symbol: normalized, messages: [{ role: 'user', content: 'Write a concise research brief using the supplied fundamentals. Cover valuation, profitability, cash flow, balance-sheet strength, and the most important risk. Use plain language and cite the evidence source.' }] }, chatResponseSchema, crypto.randomUUID()) })
-  return <><PageHeader eyebrow="Company research" title={normalized}>Fundamentals, valuation, market evidence, and model-assisted explanations.</PageHeader>{fundamentals.isPending ? <LoadingState label="Loading fundamentals" /> : isMissing(fundamentals.error) ? <EmptyState title={`No data for ${normalized}`} detail="Check the ticker, or search for the company by name."><Link to="/search" className="ui-button mt-4 rounded-full">Search companies</Link></EmptyState> : fundamentals.isError ? <ErrorState retry={() => fundamentals.refetch()} /> : <div className="space-y-4"><LivePriceCard symbol={normalized} fallbackPrice={numericMetric(fundamentals.data.metrics.regularMarketPrice)} currency={currencyCode(fundamentals.data.metrics.currency)} /><PriceHistoryCard symbol={normalized} /><section className="card"><h2 className="font-semibold">Fundamentals</h2>{Object.keys(fundamentals.data.metrics).length === 0 ? <EmptyState title="No metrics available" detail="The provider has not published fundamentals for this instrument." /> : <dl className="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">{orderedMetrics(fundamentals.data.metrics).map(([label, value]) => <div key={label}><dt className="muted text-xs uppercase tracking-wide">{metricLabel(label)}</dt><dd className="mt-1 font-semibold">{metricValue(label, value, fundamentals.data.metrics)}</dd></div>)}</dl>}<p className="muted mt-5 text-xs">Source: {fundamentals.data.source} · As of {new Date(fundamentals.data.as_of).toLocaleDateString()}</p></section><section className="card"><div className="flex flex-wrap items-center justify-between gap-3"><h2 className="flex items-center gap-2 font-semibold"><Sparkles className="text-primary" size={18} />Research brief</h2><button type="button" className="ui-button rounded-full" disabled={brief.isPending} onClick={() => brief.mutate()}>{brief.isPending ? 'Generating…' : brief.data ? 'Regenerate' : 'Generate brief'}</button></div><p className="mt-4 whitespace-pre-wrap text-sm leading-7">{brief.data?.message.content ?? buildResearchBrief(normalized, fundamentals.data.metrics)}</p>{brief.isError && <p className="mt-3 text-sm text-rose-300" role="alert">The Gemini expansion could not be generated. The financial summary above is still based on the loaded provider data.</p>}<p className="muted mt-4 text-xs">Sources: {brief.data ? brief.data.sources.map(source => source.label).join(', ') : `${fundamentals.data.source} fundamentals`}</p></section></div>}</>
 }
 
 export function CryptoPage() {
@@ -87,61 +79,5 @@ const reportStatusCopy = {
   generating: { title: 'Generating report', detail: 'This page updates when the report is ready.' },
   failed: { title: 'This report could not be generated', detail: 'Request a new report from the reports page.' },
   cancelled: { title: 'This report was cancelled', detail: 'Request a new report from the reports page.' },
-}
-const metricLabels: Record<string, string> = {
-  regularMarketPrice: 'Market Price', regularMarketChangePercent: 'Daily Change', regularMarketDayHigh: 'Day High', regularMarketDayLow: 'Day Low',
-  regularMarketVolume: 'Volume', fiftyTwoWeekHigh: '52-Week High', fiftyTwoWeekLow: '52-Week Low', shortName: 'Company', market_cap: 'Market Cap',
-  trailing_pe_ratio: 'P/E Ratio', revenue_ttm: 'Revenue (TTM)', gross_profit_ttm: 'Gross Profit (TTM)', operating_income_ttm: 'Operating Income (TTM)',
-  net_income_ttm: 'Net Income (TTM)', ebitda_ttm: 'EBITDA (TTM)', diluted_eps_ttm: 'Diluted EPS (TTM)', operating_cash_flow_ttm: 'Operating Cash Flow (TTM)',
-  free_cash_flow_ttm: 'Free Cash Flow (TTM)', total_assets: 'Total Assets', total_debt: 'Total Debt', stockholders_equity: 'Stockholders’ Equity',
-  cash_and_equivalents: 'Cash & Equivalents', current_assets: 'Current Assets', current_liabilities: 'Current Liabilities', gross_margin: 'Gross Margin',
-  operating_margin: 'Operating Margin', net_margin: 'Net Margin', current_ratio: 'Current Ratio', debt_to_equity: 'Debt to Equity',
-}
-const priceMetrics = new Set(['regularMarketPrice', 'regularMarketDayHigh', 'regularMarketDayLow', 'fiftyTwoWeekHigh', 'fiftyTwoWeekLow'])
-const compactCurrencyMetrics = new Set(['market_cap', 'revenue_ttm', 'gross_profit_ttm', 'operating_income_ttm', 'net_income_ttm', 'ebitda_ttm', 'operating_cash_flow_ttm', 'free_cash_flow_ttm', 'total_assets', 'total_debt', 'stockholders_equity', 'cash_and_equivalents', 'current_assets', 'current_liabilities'])
-const ratioMetrics = new Set(['trailing_pe_ratio', 'current_ratio', 'debt_to_equity'])
-const quoteCurrencyMetrics = new Set([...priceMetrics, 'market_cap'])
-const hiddenMetrics = new Set(['currency', 'financialCurrency'])
-const marginMetrics = new Set(['gross_margin', 'operating_margin', 'net_margin'])
-
-function orderedMetrics(metrics: Record<string, number | string | null>) {
-  const order = Object.keys(metricLabels)
-  return Object.entries(metrics).filter(([key]) => !hiddenMetrics.has(key)).sort(([left], [right]) => {
-    const leftIndex = order.indexOf(left); const rightIndex = order.indexOf(right)
-    return (leftIndex < 0 ? order.length : leftIndex) - (rightIndex < 0 ? order.length : rightIndex)
-  })
-}
-function numericMetric(value: number | string | null | undefined) { return typeof value === 'number' ? value : undefined }
-function metricLabel(key: string) {
-  if (metricLabels[key]) return metricLabels[key]
-  return key.replaceAll('_', ' ').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/\b\w/g, character => character.toUpperCase())
-}
-function metricValue(key: string, value: number | string | null, metrics: Record<string, number | string | null>) {
-  if (value === null) return '—'
-  if (typeof value === 'string') return value
-  const currency = currencyCode(quoteCurrencyMetrics.has(key) ? metrics.currency : metrics.financialCurrency ?? metrics.currency)
-  if (priceMetrics.has(key) || key === 'diluted_eps_ttm') return money(value, currency)
-  if (compactCurrencyMetrics.has(key)) return money(value, currency, { notation: 'compact', minimumFractionDigits: 0, maximumFractionDigits: 2 })
-  if (key === 'regularMarketVolume') return new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 }).format(value)
-  if (key === 'regularMarketChangePercent') return `${value.toFixed(2)}%`
-  if (marginMetrics.has(key)) return `${(value * 100).toFixed(1)}%`
-  if (ratioMetrics.has(key)) return `${value.toFixed(2)}×`
-  return new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 }).format(value)
-}
-function buildResearchBrief(symbol: string, metrics: Record<string, number | string | null>) {
-  const company = typeof metrics.shortName === 'string' ? metrics.shortName : symbol
-  const sentences: string[] = []
-  const price = numericMetric(metrics.regularMarketPrice); const marketCap = numericMetric(metrics.market_cap); const pe = numericMetric(metrics.trailing_pe_ratio)
-  if (price !== undefined) sentences.push(`${company} is trading at ${money(price, currencyCode(metrics.currency))}${marketCap !== undefined ? ` with a market capitalization of ${metricValue('market_cap', marketCap, metrics)}` : ''}${pe !== undefined ? ` and a trailing P/E ratio of ${metricValue('trailing_pe_ratio', pe, metrics)}` : ''}.`)
-  const revenue = numericMetric(metrics.revenue_ttm); const income = numericMetric(metrics.net_income_ttm); const margin = numericMetric(metrics.net_margin); const cashFlow = numericMetric(metrics.free_cash_flow_ttm)
-  if (revenue !== undefined) sentences.push(`Over the trailing twelve months, revenue was ${metricValue('revenue_ttm', revenue, metrics)}${income !== undefined ? ` and net income was ${metricValue('net_income_ttm', income, metrics)}` : ''}${margin !== undefined ? `, producing a ${metricValue('net_margin', margin, metrics)} net margin` : ''}${cashFlow !== undefined ? `; free cash flow was ${metricValue('free_cash_flow_ttm', cashFlow, metrics)}` : ''}.`)
-  const cash = numericMetric(metrics.cash_and_equivalents); const debt = numericMetric(metrics.total_debt); const currentRatio = numericMetric(metrics.current_ratio)
-  const balance = [
-    cash !== undefined && `${metricValue('cash_and_equivalents', cash, metrics)} in cash and equivalents`,
-    debt !== undefined && `${metricValue('total_debt', debt, metrics)} in total debt`,
-    currentRatio !== undefined && `a current ratio of ${metricValue('current_ratio', currentRatio, metrics)}`,
-  ].filter(part => part !== false)
-  if (balance.length > 0) sentences.push(`The latest balance sheet shows ${new Intl.ListFormat('en-US').format(balance)}.`)
-  return sentences.join(' ') || `Provider fundamentals are available for ${company}, but there is not enough normalized evidence to produce a financial summary.`
 }
 const zUndefined = z.undefined()

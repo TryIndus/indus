@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { RouterProvider, createMemoryHistory } from '@tanstack/react-router'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AppContextProvider } from './app-context'
 import type { AppContext } from './lib/context'
@@ -10,10 +10,12 @@ import { makeRouter } from './router'
 import type { AuthAdapter } from './lib/auth'
 
 const now = '2026-08-05T12:00:00.000Z'
+const barsResponse = { symbol: 'AAPL', currency: 'USD', timezone: 'America/New_York', range: '1d', bars: [{ timestamp: now, open: 217, high: 219, low: 216, close: 218.27, volume: 1200 }] }
+vi.mock('./components/PriceChart', () => ({ default: ({ symbol }: { symbol: string }) => <div role="img" aria-label={`${symbol} chart`} /> }))
 afterEach(() => { sessionStorage.clear(); vi.restoreAllMocks() })
 function responseFor(path: string): unknown {
   if (path === '/v1/market/summary') return { indices: [], watchlist: [] }
-  if (path.startsWith('/v1/market/history/')) return { symbol: 'AAPL', currency: 'USD', range: '1y', points: [{ timestamp: '2025-08-05T12:00:00.000Z', close: 180 }, { timestamp: now, close: 218.27 }] }
+  if (path.startsWith('/v1/market/bars/')) return barsResponse
   if (path.startsWith('/v1/fundamentals/')) return { symbol: 'AAPL', as_of: now, source: 'Yahoo Finance', metrics: { regularMarketPrice: 218.27, market_cap: 3_200_000_000_000, net_margin: 0.25 } }
   if (path === '/v1/me') return { id: '00000000-0000-4000-8000-000000000001', email: 'user@example.test', display_name: 'Avery Investor', created_at: now, updated_at: now }
   return { next_cursor: null, items: [] }
@@ -308,18 +310,92 @@ describe('application routing', () => {
     expect(await screen.findByText('No instruments yet')).toBeVisible()
   })
 
-  it('normalizes company symbols for display', async () => {
+  it('shows a company with its price, chart, and grouped fundamentals', async () => {
     await renderPath('/company/aapl', true)
-    expect(await screen.findByRole('heading', { name: 'AAPL' })).toBeVisible()
-    expect(screen.getByText('Market Price')).toBeVisible()
-    expect(screen.getAllByText('$218.27')).toHaveLength(3)
-    expect(screen.getByText('Market Cap')).toBeVisible()
+    expect(await screen.findByRole('heading', { name: 'AAPL', level: 1 })).toBeVisible()
+    expect(within(screen.getByRole('group', { name: 'Latest price' })).getByText('$218.27')).toBeVisible()
+    expect(await screen.findByRole('img', { name: 'AAPL chart' })).toBeVisible()
+    expect(screen.getByRole('heading', { name: 'Valuation' })).toBeVisible()
+    expect(screen.getByRole('button', { name: 'What Market Cap means' })).toBeVisible()
     expect(screen.getByText(/^\$3\.2/)).toBeVisible()
     expect(screen.getByText('25.0%')).toBeVisible()
     expect(screen.queryByText('market_cap')).not.toBeInTheDocument()
-    expect(await screen.findByRole('img', { name: 'AAPL one-year closing price chart' })).toBeVisible()
     expect(screen.getByText(/AAPL is trading at \$218\.27/)).toBeVisible()
-    expect(screen.getByText(/Source: Yahoo Finance/)).toBeVisible()
+    expect(screen.queryByText(/^Sources?:/)).not.toBeInTheDocument()
+  })
+
+  it('explains fundamentals on demand with one request and hands a follow-up to the chat', async () => {
+    const mutation = vi.fn((path: string) => path === '/v1/chat'
+      ? { conversation_id: '00000000-0000-4000-8000-000000000010', message: { role: 'assistant', content: 'Compare it with operating margin.' }, sources: [], usage: { input_tokens: 1, output_tokens: 1 } }
+      : { symbol: 'AAPL', as_of: now, explanations: [{ metric: 'net_margin', explanation: 'A quarter of revenue becomes profit.', signal: 'positive' }, { metric: 'market_cap', explanation: 'A very large company.', signal: 'neutral' }] })
+    await renderPath('/company/AAPL', true, undefined, mutation)
+    const margin = await screen.findByRole('button', { name: 'AI insight: Net Margin 25.0%' })
+    expect(mutation).not.toHaveBeenCalled()
+    fireEvent.click(margin)
+    expect(await screen.findByText('A quarter of revenue becomes profit.')).toBeVisible()
+    expect(screen.getByText('Positive')).toBeVisible()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(screen.queryByText('A quarter of revenue becomes profit.')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /AI insight: Market Cap/ }))
+    expect(await screen.findByText('A very large company.')).toBeVisible()
+    expect(mutation).toHaveBeenCalledTimes(1)
+    expect(mutation).toHaveBeenCalledWith('/v1/explanations', 'POST', { symbol: 'AAPL', metrics: ['market_cap', 'net_margin'] }, expect.stringMatching(/^[0-9a-f-]{36}$/))
+    fireEvent.click(screen.getByRole('button', { name: 'Ask a follow-up' }))
+    expect(await screen.findByText('Compare it with operating margin.')).toBeVisible()
+  })
+
+  it('explains an insight failure and retries it only when asked', async () => {
+    let failures = 0
+    const mutation = vi.fn(() => { if (failures++ === 0) throw new ApiError('limited', 429); return { symbol: 'AAPL', as_of: now, explanations: [{ metric: 'net_margin', explanation: 'Recovered insight.' }] } })
+    await renderPath('/company/AAPL', true, undefined, mutation)
+    fireEvent.click(await screen.findByRole('button', { name: /AI insight: Net Margin/ }))
+    expect(await screen.findByText(/reached the limit for AI insights/)).toBeVisible()
+    expect(mutation).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(await screen.findByText('Recovered insight.')).toBeVisible()
+  })
+
+  it('shows what a metric means without spending an AI request', async () => {
+    const mutation = vi.fn()
+    await renderPath('/company/AAPL', true, undefined, mutation)
+    fireEvent.click(await screen.findByRole('button', { name: 'What Net Margin means' }))
+    expect(screen.getByText(/share of revenue left as profit/)).toBeVisible()
+    fireEvent.pointerDown(document.body)
+    expect(screen.queryByText(/share of revenue left as profit/)).not.toBeInTheDocument()
+    expect(mutation).not.toHaveBeenCalled()
+  })
+
+  it('holds a conversation about the company and recovers from a failed answer', async () => {
+    let calls = 0
+    const mutation = vi.fn((_path: string, _method: string, _body: unknown) => {
+      calls += 1
+      if (calls === 2) throw new Error('provider detail')
+      return { conversation_id: '00000000-0000-4000-8000-000000000010', message: { role: 'assistant', content: `Answer ${calls}` }, sources: [], usage: { input_tokens: 1, output_tokens: 1 } }
+    })
+    await renderPath('/company/AAPL', true, undefined, mutation)
+    fireEvent.click(await screen.findByRole('button', { name: 'What do the margins say about earnings quality?' }))
+    expect(await screen.findByText('Answer 1')).toBeVisible()
+    fireEvent.change(screen.getByLabelText('Ask about AAPL'), { target: { value: 'And the risk?' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send question' }))
+    expect(await screen.findByText('Indus could not answer that.')).toBeVisible()
+    expect(screen.queryByText(/provider detail/)).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(await screen.findByText('Answer 3')).toBeVisible()
+    expect(mutation.mock.calls[2][2]).toEqual({ symbol: 'AAPL', messages: [
+      { role: 'user', content: 'What do the margins say about earnings quality?' }, { role: 'assistant', content: 'Answer 1' }, { role: 'user', content: 'And the risk?' }] })
+  })
+
+  it('adds and removes a favorite from the company page', async () => {
+    const favorite = { id: '00000000-0000-4000-8000-000000000007', symbol: 'BTC/USD', instrument_type: 'crypto', created_at: now }
+    let items: unknown[] = []
+    const mutation = vi.fn((_path: string, method: string) => { items = method === 'POST' ? [favorite] : []; return method === 'POST' ? favorite : undefined })
+    await renderPath('/company/BTC%2FUSD', true, path => path.startsWith('/v1/favorites') ? { next_cursor: null, items } : responseFor(path), mutation)
+    const add = await screen.findByRole('button', { name: 'Favorite' })
+    await waitFor(() => expect(add).toBeEnabled())
+    fireEvent.click(add)
+    fireEvent.click(await screen.findByRole('button', { name: 'Favorited' }))
+    expect(await screen.findByRole('button', { name: 'Favorite' })).toBeVisible()
+    expect(mutation.mock.calls.map(call => call.slice(0, 2))).toEqual([['/v1/favorites', 'POST'], [`/v1/favorites/${favorite.id}`, 'DELETE']])
   })
 
   it('generates a grounded company research brief on demand', async () => {

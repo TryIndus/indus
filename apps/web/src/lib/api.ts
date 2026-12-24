@@ -51,7 +51,16 @@ export const reportPageSchema = page(reportSchema)
 export type Report = z.infer<typeof reportSchema>
 export type ReportPage = z.infer<typeof reportPageSchema>
 export const fundamentalsSchema = z.object({ symbol: z.string(), as_of: dateTime, source: z.string(), metrics: z.record(z.string(), z.union([z.number(), z.string(), z.null()])) })
-export const marketHistorySchema = z.object({ symbol: z.string(), currency: z.string().length(3), range: z.literal('1y'), points: z.array(z.object({ timestamp: dateTime, close: z.number().nonnegative() })).min(1).max(400) })
+export const marketBarsSchema = z.object({
+  symbol: z.string(), currency: z.string().length(3), timezone: z.string(), range: z.enum(['1d', '5d', '1m', '6m', '1y', '5y']),
+  bars: z.array(z.object({ timestamp: dateTime, open: z.number().nonnegative(), high: z.number().nonnegative(), low: z.number().nonnegative(), close: z.number().nonnegative(), volume: z.number().int().nonnegative() })).min(1).max(2000),
+})
+export type MarketBars = z.infer<typeof marketBarsSchema>
+export const explanationsSchema = z.object({
+  symbol: z.string(), as_of: dateTime,
+  explanations: z.array(z.object({ metric: z.string(), explanation: z.string(), signal: z.enum(['positive', 'caution', 'negative', 'neutral']).default('neutral') })),
+})
+export type MetricInsight = z.infer<typeof explanationsSchema>['explanations'][number]
 export const chatResponseSchema = z.object({
   conversation_id: z.string().uuid(),
   message: z.object({ role: z.literal('assistant'), content: z.string() }),
