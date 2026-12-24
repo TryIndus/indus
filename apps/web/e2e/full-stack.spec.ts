@@ -191,6 +191,8 @@ test.describe('Chromium full-stack journeys', () => {
     await expect(page.getByRole('heading', { name: 'BTC/USD' })).toBeVisible()
     const chart = page.getByRole('region', { name: 'BTC/USD price chart' })
     await expect(chart.locator('canvas').first()).toBeVisible()
+    // The chart reads out the bar under the pointer, and the latest one when the pointer is elsewhere.
+    await page.mouse.move(0, 0)
     await expect(chart.getByText('$200.00')).toBeVisible()
     await chart.getByRole('button', { name: '1Y' }).click()
     await expect(chart.getByRole('button', { name: '1Y' })).toHaveAttribute('aria-pressed', 'true')
