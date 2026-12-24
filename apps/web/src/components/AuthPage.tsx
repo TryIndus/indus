@@ -119,14 +119,26 @@ export function AuthPage() {
     if (next !== 'confirm') setPassword('')
   }
 
+  // Cognito sends nothing by itself when someone returns to an unfinished sign-up.
+  const sendUnfinishedSignUpCode = async () => {
+    await auth.resendConfirmationCode(email)
+    startCooldown()
+    setMessage('Your email is not confirmed yet. We sent a new code. Enter it here to finish.')
+  }
+
   const perform = async (action: () => Promise<void>) => {
     if (busyRef.current) return
     busyRef.current = true
     setBusy(true); setError(''); setMessage('')
     try { await action() } catch (cause) {
       const cognitoError = cause as { name?: string; code?: string } | null
-      if (cognitoError?.name === 'UserNotConfirmedException' || cognitoError?.code === 'UserNotConfirmedException') {
-        setMode('confirm'); setCode(''); setMessage('Confirm your email to finish setting up your account.')
+      const reason = cognitoError?.name ?? cognitoError?.code
+      if (reason === 'UserNotConfirmedException') {
+        setMode('confirm'); setCode('')
+        try { await sendUnfinishedSignUpCode() } catch (resendCause) { setError(authErrorMessage(resendCause, 'confirm')) }
+      } else if (reason === 'UsernameExistsException') {
+        // Cognito only resends to an unconfirmed account, so a refusal means this one is already in use.
+        try { await sendUnfinishedSignUpCode(); setMode('confirm'); setCode('') } catch { setError(authErrorMessage(cause, mode)) }
       } else setError(authErrorMessage(cause, mode))
     } finally { busyRef.current = false; setBusy(false) }
   }

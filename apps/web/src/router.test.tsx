@@ -125,15 +125,51 @@ describe('application routing', () => {
     fireEvent.change(screen.getByLabelText(/^Password/), { target: { value: 'Password123!Secure' } })
     fireEvent.click(screen.getByRole('button', { name: 'Sign in' }))
     expect(await screen.findByRole('heading', { name: 'Confirm your account.' })).toBeVisible()
-    expect(screen.getByText(/Confirm your email to finish/)).toBeVisible()
-    fireEvent.click(screen.getByRole('button', { name: 'Send a new code' }))
     await waitFor(() => expect(resendConfirmationCode).toHaveBeenCalledWith('user@example.test'))
+    expect(await screen.findByText(/We sent a new code/)).toBeVisible()
     expect(screen.getByRole('button', { name: /Resend in 30s/ })).toBeDisabled()
     fireEvent.change(screen.getByLabelText('Verification code'), { target: { value: '123456' } })
     fireEvent.click(screen.getByRole('button', { name: 'Confirm account' }))
     await waitFor(() => expect(router.state.location.pathname).toBe('/dashboard'))
     expect(confirmSignUp).toHaveBeenCalledWith('user@example.test', '123456')
     expect(passwordSignIn).toHaveBeenCalledTimes(2)
+  })
+
+  it('sends a new code when an unfinished sign-up is started again', async () => {
+    const signUp = vi.fn(async () => { throw Object.assign(new Error('exists'), { name: 'UsernameExistsException' }) })
+    const fill = () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Create an account' }))
+      fireEvent.change(screen.getByLabelText('First name'), { target: { value: 'Avery' } })
+      fireEvent.change(screen.getByLabelText('Last name'), { target: { value: 'Investor' } })
+      fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'user@example.test' } })
+      fireEvent.change(screen.getByLabelText(/^Password/), { target: { value: 'Password123!Secure' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Create account' }))
+    }
+    const resendConfirmationCode = vi.fn(async () => {})
+    await renderPath('/auth', false, undefined, undefined, { signUp, resendConfirmationCode })
+    fill()
+    expect(await screen.findByRole('heading', { name: 'Confirm your account.' })).toBeVisible()
+    expect(resendConfirmationCode).toHaveBeenCalledWith('user@example.test')
+
+    cleanupView()
+    sessionStorage.clear()
+    const alreadyConfirmed = vi.fn(async () => { throw Object.assign(new Error('User is already confirmed.'), { name: 'InvalidParameterException' }) })
+    await renderPath('/auth', false, undefined, undefined, { signUp, resendConfirmationCode: alreadyConfirmed })
+    fill()
+    expect(await screen.findByText(/An account already uses this email/)).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Create account' })).toBeVisible()
+  })
+
+  it('lets the user retry when the automatic code cannot be sent', async () => {
+    const passwordSignIn = vi.fn(async () => { throw Object.assign(new Error('unconfirmed'), { name: 'UserNotConfirmedException' }) })
+    const resendConfirmationCode = vi.fn(async () => { throw Object.assign(new Error('limit'), { name: 'LimitExceededException' }) })
+    await renderPath('/auth', false, undefined, undefined, { passwordSignIn, resendConfirmationCode })
+    fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'user@example.test' } })
+    fireEvent.change(screen.getByLabelText(/^Password/), { target: { value: 'Password123!Secure' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }))
+    expect(await screen.findByRole('heading', { name: 'Confirm your account.' })).toBeVisible()
+    expect(await screen.findByText(/Too many attempts/)).toBeVisible()
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Send a new code' })).toBeEnabled())
   })
 
   it('keeps confirmation retryable after a delivery or code error', async () => {
