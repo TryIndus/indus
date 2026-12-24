@@ -4,7 +4,6 @@ mock_provider "aws" {
   mock_data "aws_partition" { defaults = { partition = "aws" } }
   mock_data "aws_caller_identity" { defaults = { account_id = "111111111111" } }
   mock_data "aws_ssm_parameter" { defaults = { value = "ami-test" } }
-  mock_data "aws_route53_zone" { defaults = { zone_id = "Z0123456789EXAMPLE" } }
   mock_data "aws_iam_policy_document" {
     defaults = {
       json = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ec2.amazonaws.com\"},\"Action\":\"sts:AssumeRole\"}]}"
@@ -48,6 +47,14 @@ run "single_host_cost_profile" {
   assert {
     condition     = aws_cognito_user_pool_client.web.prevent_user_existence_errors == "ENABLED"
     error_message = "The optimized Cognito client must avoid revealing account existence."
+  }
+  assert {
+    condition     = aws_cognito_user_pool_client.web.supported_identity_providers == toset(["COGNITO", "Google"])
+    error_message = "The web client must offer password and Google sign-in."
+  }
+  assert {
+    condition     = length(aws_cognito_user_pool.this.email_configuration) == 0 && length(aws_ses_domain_identity.cognito) == 0
+    error_message = "Cognito must keep its default email sender unless branded email is enabled."
   }
   assert {
     condition     = aws_db_instance.this.multi_az == false
@@ -102,22 +109,19 @@ run "supplementary_monitoring_can_be_restored" {
   }
 }
 
-run "ses_domain_is_ready_before_the_sender_switch" {
-  command = plan
-  assert {
-    condition     = aws_ses_domain_identity.cognito.domain == "tryindus.ca" && length(aws_route53_record.cognito_dkim) == 3 && length(aws_cognito_user_pool.this.email_configuration) == 0
-    error_message = "The SES domain must exist while Cognito keeps its default sender."
-  }
-}
-
-run "branded_cognito_confirmation_email_uses_ses" {
+run "branded_cognito_confirmation_email_is_opt_in" {
   command = plan
   variables {
     enable_branded_cognito_email = true
+    branded_email_zone_id        = "Z0123456789EXAMPLE"
   }
   assert {
     condition     = aws_cognito_user_pool.this.email_configuration[0].email_sending_account == "DEVELOPER"
     error_message = "Branded verification emails must use the optimized SES identity when explicitly enabled."
+  }
+  assert {
+    condition     = aws_ses_domain_identity.cognito[0].domain == "tryindus.ca"
+    error_message = "Branded email must use the existing production domain."
   }
   assert {
     condition     = strcontains(aws_cognito_user_pool.this.verification_message_template[0].email_message, "{####}")
