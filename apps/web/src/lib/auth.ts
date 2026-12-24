@@ -1,4 +1,5 @@
-import { AuthenticationDetails, CognitoUser, CognitoUserAttribute, CognitoUserPool, type CognitoUserSession } from 'amazon-cognito-identity-js'
+import { AuthenticationDetails, CognitoAccessToken, CognitoIdToken, CognitoRefreshToken, CognitoUser, CognitoUserAttribute, CognitoUserPool, CognitoUserSession } from 'amazon-cognito-identity-js'
+import { z } from 'zod'
 
 export interface AuthUser {
   id: string
@@ -6,6 +7,11 @@ export interface AuthUser {
 }
 
 export interface AuthAdapter {
+  readonly googleSignInAvailable: boolean
+  /** Leaves the app for Google; the browser returns to /auth/callback. */
+  startGoogleSignIn(destination: string): Promise<void>
+  /** Finishes the redirect and returns the destination given at the start. */
+  completeGoogleSignIn(query: URLSearchParams): Promise<string>
   getUser(): Promise<AuthUser | null>
   signOut(): Promise<boolean>
   accessToken(): Promise<string | null>
@@ -17,10 +23,58 @@ export interface AuthAdapter {
   confirmPasswordReset(email: string, code: string, password: string): Promise<void>
 }
 
+const GOOGLE_FLOW_KEY = 'indus:google-sign-in'
+const googleFlowSchema = z.object({ state: z.string().min(1), verifier: z.string().min(1), destination: z.string() })
+const tokenResponseSchema = z.object({ id_token: z.string().min(1), access_token: z.string().min(1), refresh_token: z.string().min(1) })
+
+const base64Url = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+const callbackUrl = () => `${window.location.origin}/auth/callback`
+
 class CognitoAuthAdapter implements AuthAdapter {
   private readonly pool: CognitoUserPool
+  private readonly hostedUi: string | undefined
 
-  constructor(pool: CognitoUserPool) { this.pool = pool }
+  constructor(pool: CognitoUserPool, hostedUi?: string) { this.pool = pool; this.hostedUi = hostedUi }
+
+  get googleSignInAvailable() { return Boolean(this.hostedUi) }
+
+  async startGoogleSignIn(destination: string) {
+    if (!this.hostedUi) throw new Error('Google sign-in is not configured for this environment.')
+    const state = crypto.randomUUID()
+    const verifier = base64Url(crypto.getRandomValues(new Uint8Array(32)))
+    const challenge = base64Url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))))
+    sessionStorage.setItem(GOOGLE_FLOW_KEY, JSON.stringify({ state, verifier, destination }))
+    window.location.assign(`${this.hostedUi}/oauth2/authorize?${new URLSearchParams({
+      identity_provider: 'Google', response_type: 'code', client_id: this.pool.getClientId(), redirect_uri: callbackUrl(),
+      scope: 'openid email profile', state, code_challenge: challenge, code_challenge_method: 'S256',
+    })}`)
+  }
+
+  async completeGoogleSignIn(query: URLSearchParams) {
+    // Each attempt is single use, so take it out of storage before anything can fail.
+    const stored = sessionStorage.getItem(GOOGLE_FLOW_KEY)
+    sessionStorage.removeItem(GOOGLE_FLOW_KEY)
+    const flow = googleFlowSchema.parse(JSON.parse(stored ?? 'null'))
+    const code = query.get('code')
+    if (!this.hostedUi || !code || query.get('state') !== flow.state) throw new Error('Google sign-in was not completed.')
+
+    const response = await fetch(`${this.hostedUi}/oauth2/token`, {
+      method: 'POST',
+      body: new URLSearchParams({ grant_type: 'authorization_code', client_id: this.pool.getClientId(), code, redirect_uri: callbackUrl(), code_verifier: flow.verifier }),
+    })
+    if (!response.ok) throw new Error('Google sign-in could not be verified.')
+    const tokens = tokenResponseSchema.parse(await response.json())
+
+    // Storing the session through the Cognito client gives it the same refresh and sign-out handling as a password session.
+    const idToken = new CognitoIdToken({ IdToken: tokens.id_token })
+    const username = z.string().min(1).parse(idToken.payload['cognito:username'])
+    new CognitoUser({ Username: username, Pool: this.pool }).setSignInUserSession(new CognitoUserSession({
+      IdToken: idToken,
+      AccessToken: new CognitoAccessToken({ AccessToken: tokens.access_token }),
+      RefreshToken: new CognitoRefreshToken({ RefreshToken: tokens.refresh_token }),
+    }))
+    return flow.destination
+  }
 
   private passwordSession(): Promise<CognitoUserSession | null> {
     const user = this.pool.getCurrentUser()
@@ -81,7 +135,10 @@ class CognitoAuthAdapter implements AuthAdapter {
 }
 
 class UnconfiguredAuthAdapter implements AuthAdapter {
+  readonly googleSignInAvailable = false
   private unavailable(): never { throw new Error('Authentication is not configured for this environment.') }
+  async startGoogleSignIn() { this.unavailable() }
+  async completeGoogleSignIn(): Promise<string> { return this.unavailable() }
   async getUser() { return null }
   async signOut() { return false }
   async accessToken() { return null }
@@ -97,6 +154,9 @@ const E2E_AUTH_KEY = 'indus:e2e-auth'
 const browserStorage = () => globalThis.window?.localStorage
 
 class E2eAuthAdapter implements AuthAdapter {
+  readonly googleSignInAvailable = true
+  async startGoogleSignIn(destination: string) { window.location.assign(`/auth/callback?${new URLSearchParams({ destination })}`) }
+  async completeGoogleSignIn(query: URLSearchParams) { browserStorage()?.setItem(E2E_AUTH_KEY, 'true'); return query.get('destination') ?? '' }
   async getUser() { return browserStorage()?.getItem(E2E_AUTH_KEY) === 'true' ? { id: 'e2e-user', email: 'investor@example.test' } : null }
   async signOut() { browserStorage()?.removeItem(E2E_AUTH_KEY); return false }
   async accessToken() { return browserStorage()?.getItem(E2E_AUTH_KEY) === 'true' ? 'e2e-access-token' : null }
@@ -117,5 +177,5 @@ export function createAuthAdapter(): AuthAdapter {
 
   const userPoolId = new URL(authority).pathname.replace(/^\//, '')
   const pool = new CognitoUserPool({ UserPoolId: userPoolId, ClientId: clientId })
-  return new CognitoAuthAdapter(pool)
+  return new CognitoAuthAdapter(pool, import.meta.env.VITE_COGNITO_HOSTED_UI || undefined)
 }

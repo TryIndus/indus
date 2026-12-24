@@ -1,0 +1,21 @@
+# Google sign-in
+
+The web app shows "Sign in with Google" only when it is built with the Cognito hosted domain. Until then, `/auth` opens the password form.
+
+The Google client secret lives in Cognito and Google only. It is not in Terraform, because Terraform would copy it into state and into the plan file that the infrastructure workflow uploads.
+
+## Set up
+
+`<hosted-domain>` is the `identity.hosted_ui` Terraform output, such as `https://indus-optimized-<account-id>.auth.us-east-1.amazoncognito.com`.
+
+1. **Google Cloud Console.** Configure the OAuth consent screen for external users with the `openid`, `email`, and `profile` scopes, and publish it. Create an OAuth client of type "Web application" with:
+   - Authorized JavaScript origin: `<hosted-domain>`
+   - Authorized redirect URI: `<hosted-domain>/oauth2/idpresponse`
+2. **Cognito console.** Open the user pool, then Social and external providers, and add Google with the client ID and secret. Use the scopes `profile email openid`. Map `email` to `email`, `email_verified` to `email_verified`, and `name` to `name`. Rails rejects users whose email is not verified, so the `email_verified` mapping is required.
+3. **Terraform.** Dispatch `optimized-infrastructure` with `apply`. This lets the web client use Google. It fails if step 2 has not been done.
+4. **Web app.** Set the GitHub variable `OPTIMIZED_COGNITO_HOSTED_UI` to `<hosted-domain>`, then publish and deploy the application.
+5. **Test it.** Sign in with a Google account, open a stock, sign out, and cancel one attempt at Google to check that `/auth` explains it.
+
+## Turn it off
+
+Clear `OPTIMIZED_COGNITO_HOSTED_UI`, then publish and deploy. Password sign-in is unaffected. Users who only signed in with Google cannot reach their account until it is back.

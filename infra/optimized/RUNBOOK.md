@@ -68,16 +68,18 @@ Kafka or ElastiCache IAM settings here. To rotate secrets, update Secrets
 Manager and restart the optimized systemd service; startup refreshes the
 root-owned files under `/run/indus-optimized`.
 
-The Cognito pool has its own users and issuer; MFA is off. Terraform keeps an SES
-identity for `tryindus.ca` ready, and `enable_branded_cognito_email` selects
-whether Cognito sends from it. See the
-[email runbook](../../docs/runbooks/cognito-email.md) for the rollout.
+The Cognito pool has its own users and issuer; MFA is off. Before enabling
+`enable_branded_cognito_email`, confirm SES production sending access in the
+region and set `branded_email_zone_id` to the existing `tryindus.ca` zone.
+Terraform creates the SES identity and DKIM records there. Keep the flag off
+until delivery prerequisites are met; the default Cognito sender remains available.
 
 ## Publish and deploy
 
 1. Set public GitHub variables `OPTIMIZED_WEB_ORIGIN`,
    `OPTIMIZED_COGNITO_AUTHORITY`, and `OPTIMIZED_COGNITO_CLIENT_ID` from the
-   optimized outputs. Set the instance ID, release-role ARN, and runtime secret
+   optimized outputs. `OPTIMIZED_COGNITO_HOSTED_UI` is optional and shows
+   [Google sign-in](../../docs/runbooks/google-sign-in.md). Set the instance ID, release-role ARN, and runtime secret
    ARNs in the deployment environment. See the
    [release workflow](../../.github/workflows/optimized-application.yml) for names.
 2. Dispatch `optimized-application` with `publish`. It scans and pushes images,

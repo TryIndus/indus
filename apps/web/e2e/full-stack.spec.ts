@@ -43,9 +43,10 @@ test.describe('Chromium full-stack journeys', () => {
     await expect(page).toHaveURL(/\/auth(?:\?.*)?$/)
     await expect(page.getByRole('heading', { name: 'Continue your research.' })).toBeVisible()
 
+    await page.getByRole('button', { name: 'Sign in with password' }).click()
     await page.getByLabel('Email').fill('investor@example.test')
     await page.locator('input[autocomplete="current-password"]').fill('Password123!Secure')
-    await page.getByRole('button', { name: 'Sign in' }).click()
+    await page.getByRole('button', { name: 'Sign in', exact: true }).click()
 
     await expect(page).toHaveURL(/\/reports$/)
     const summary = page.waitForResponse(response =>
@@ -63,8 +64,16 @@ test.describe('Chromium full-stack journeys', () => {
     await expect(page).toHaveURL(/\/auth(?:\?.*)?$/)
   })
 
+  test('returns from Google sign-in to the page the user asked for', async ({ page }) => {
+    await page.goto('/reports')
+    await page.getByRole('button', { name: 'Sign in with Google' }).click()
+    await expect(page).toHaveURL(/\/reports$/)
+    await expect(page.getByRole('heading', { name: 'Reports', exact: true })).toBeVisible()
+  })
+
   test('keeps email confirmation inside the Indus sign-in experience', async ({ page }) => {
     await page.goto('/auth')
+    await page.getByRole('button', { name: 'Sign in with password' }).click()
     await page.getByRole('button', { name: 'Create an account' }).click()
     await page.getByLabel('First name').fill('Avery')
     await page.getByLabel('Last name').fill('Investor')
@@ -83,6 +92,7 @@ test.describe('Chromium full-stack journeys', () => {
 
   test('lets a user request a replacement confirmation code without leaving Indus', async ({ page }) => {
     await page.goto('/auth')
+    await page.getByRole('button', { name: 'Sign in with password' }).click()
     await page.getByRole('button', { name: 'Confirm your email' }).click()
     await expect(page.getByLabel('Email')).toBeFocused()
     await page.getByLabel('Email').fill('investor@example.test')
@@ -263,7 +273,7 @@ test.describe('Chromium full-stack journeys', () => {
 
   test('keeps the compiled sign-in shell within its local load budget', async ({ page }) => {
     await page.goto('/auth')
-    await expect(page.getByRole('button', { name: 'Sign in' })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Sign in with Google' })).toBeVisible()
     const loadTime = await page.evaluate(() => {
       const navigation = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming
       return navigation.loadEventEnd - navigation.startTime

@@ -23,6 +23,9 @@ function context(authenticated: boolean, resolve: (path: string) => unknown | Pr
   let authState = authenticated
   return {
     auth: {
+      googleSignInAvailable: false,
+      startGoogleSignIn: vi.fn(async () => {}),
+      completeGoogleSignIn: vi.fn(async () => { authState = true; return '/dashboard' }),
       getUser: vi.fn(async () => authState ? { id: 'user-1', email: 'user@example.test' } : null),
       signOut: vi.fn(async () => { authState = false; return false }),
       accessToken: vi.fn(async () => null),
@@ -413,7 +416,45 @@ describe('application routing', () => {
     expect(await screen.findByRole('heading', { name: 'Company research' })).toBeVisible()
   })
 
-  it('offers Cognito email sign-in without a hosted-provider option', async () => {
+  it('offers Google first and password second, then opens the password form', async () => {
+    const startGoogleSignIn = vi.fn(async () => {})
+    await renderPath('/auth?redirect=%2Fcompany%2FAAPL', false, undefined, undefined, { googleSignInAvailable: true, startGoogleSignIn })
+    expect(screen.getAllByRole('button').map(button => button.textContent)).toEqual(['Sign in with Google', 'Sign in with password'])
+    expect(screen.queryByLabelText('Email')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in with Google' }))
+    await waitFor(() => expect(startGoogleSignIn).toHaveBeenCalledWith('/company/AAPL'))
+
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Sign in with password' })).toBeEnabled())
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in with password' }))
+    expect(screen.getByLabelText('Email')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Create an account' })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Other sign-in options' }))
+    expect(screen.getByRole('button', { name: 'Sign in with Google' })).toBeVisible()
+  })
+
+  it('finishes a Google sign-in at the requested page but never off-site', async () => {
+    for (const [destination, expected] of [['/company/AAPL', '/company/AAPL'], ['//evil.test', '/dashboard']]) {
+      let signedIn = false
+      const completeGoogleSignIn = vi.fn(async (query: URLSearchParams) => { expect(query.get('code')).toBe('abc'); signedIn = true; return destination })
+      const getUser = vi.fn(async () => signedIn ? { id: 'user-1' } : null)
+      const router = await renderPath('/auth/callback?code=abc&state=s-1', false, undefined, undefined, { completeGoogleSignIn, getUser })
+      await waitFor(() => expect(router.state.location.pathname).toBe(expected))
+      expect(completeGoogleSignIn).toHaveBeenCalledOnce()
+      cleanupView()
+    }
+  })
+
+  it('returns to the sign-in options when Google sign-in fails', async () => {
+    const completeGoogleSignIn = vi.fn(async () => { throw new Error('provider detail') })
+    const router = await renderPath('/auth/callback?error=access_denied', false, undefined, undefined, { googleSignInAvailable: true, completeGoogleSignIn })
+    await waitFor(() => expect(router.state.location.pathname).toBe('/auth'))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Google sign-in did not finish.')
+    expect(screen.queryByText(/provider detail/)).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Sign in with Google' })).toBeVisible()
+  })
+
+  it('goes straight to the password form when Google is not configured', async () => {
     await renderPath('/auth', false)
     expect(screen.getByLabelText('Email')).toBeVisible()
     expect(screen.getByLabelText('Password')).toBeVisible()
