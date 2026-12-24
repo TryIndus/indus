@@ -5,6 +5,7 @@ module Fundamentals
   class YahooAdapter < FundamentalsProvider
     ENDPOINT = "https://query1.finance.yahoo.com/v7/finance/spark".freeze
     TIMESERIES_ENDPOINT = "https://query1.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries".freeze
+    SEARCH_ENDPOINT = "https://query1.finance.yahoo.com/v1/finance/search".freeze
     MAX_BATCH_SIZE = 25
     DEFAULT_TIMEOUT = 10
     # Yahoo often omits total revenue; operating revenue then stands in for it. Earlier entries win.
@@ -25,15 +26,21 @@ module Fundamentals
       "quarterlyStockholdersEquity" => "stockholders_equity",
       "quarterlyCashAndCashEquivalents" => "cash_and_equivalents",
       "quarterlyCurrentAssets" => "current_assets",
-      "quarterlyCurrentLiabilities" => "current_liabilities"
+      "quarterlyCurrentLiabilities" => "current_liabilities",
+      "quarterlyOrdinarySharesNumber" => "shares_outstanding"
     }.freeze
+    # Inputs for derived metrics only; these are not published themselves.
+    DEPRECIATION = "trailingDepreciationAndAmortization".freeze
+    REPORTED_PE = "quarterlyPeRatio".freeze
+    QUARTERLY_REVENUE = %w[quarterlyTotalRevenue quarterlyOperatingRevenue].freeze
+    TIMESERIES_TYPES = [ *TIMESERIES_METRICS.keys, DEPRECIATION, REPORTED_PE, *QUARTERLY_REVENUE ].freeze
 
     def initialize(transport: Net::HTTP) = @transport = transport
 
     def fetch(symbol:)
       normalized = normalized_symbol(symbol)
       snapshot = fetch_many(symbols: [ normalized ], timeout: DEFAULT_TIMEOUT).fetch(normalized)
-      enrich(snapshot)
+      with_profile(enrich(snapshot))
     rescue KeyError
       raise NotFound, "symbol not found"
     end
@@ -83,7 +90,7 @@ module Fundamentals
     def enrich(snapshot)
       uri = URI("#{TIMESERIES_ENDPOINT}/#{URI.encode_www_form_component(YahooSymbol.to_provider(snapshot.symbol))}")
       uri.query = URI.encode_www_form(
-        type: TIMESERIES_METRICS.keys.join(","),
+        type: TIMESERIES_TYPES.join(","),
         period1: 5.years.ago.to_i,
         period2: Time.current.to_i
       )
@@ -99,7 +106,7 @@ module Fundamentals
       raise Error, "fundamentals timeseries returned invalid data" unless rows.is_a?(Array)
 
       metrics = TIMESERIES_METRICS.each_with_object({}) do |(provider_key, name), result|
-        latest = rows.find { |row| row[provider_key].is_a?(Array) }&.fetch(provider_key)&.last
+        latest = series(rows, provider_key).last
         value = latest&.dig("reportedValue", "raw")
         next if result.key?(name) || !value.is_a?(Numeric)
 
@@ -107,7 +114,9 @@ module Fundamentals
         # Statements can be reported in another currency than the quote, e.g. TWD for TSM.
         result["financialCurrency"] = latest["currencyCode"] if name == "revenue_ttm" && latest["currencyCode"].present?
       end
-      add_derived_metrics!(metrics)
+      add_derived_metrics!(metrics, rows)
+      add_valuation_metrics!(metrics, snapshot.metrics, series(rows, REPORTED_PE).last&.dig("reportedValue", "raw"))
+      metrics.compact!
 
       FundamentalsSnapshot.new(symbol: snapshot.symbol, as_of: snapshot.as_of,
         metrics: snapshot.metrics.merge(metrics), source_reference: snapshot.source_reference)
@@ -117,13 +126,84 @@ module Fundamentals
       snapshot
     end
 
-    def add_derived_metrics!(metrics)
+    def with_profile(snapshot)
+      return snapshot if snapshot.symbol.include?("/")
+
+      provider_symbol = YahooSymbol.to_provider(snapshot.symbol)
+      uri = URI(SEARCH_ENDPOINT)
+      uri.query = URI.encode_www_form(q: provider_symbol, quotesCount: 5, newsCount: 0)
+      request = Net::HTTP::Get.new(uri, { "Accept" => "application/json", "User-Agent" => "Indus/1.0" })
+      response = Timeout.timeout(3) do
+        @transport.start(uri.host, uri.port, use_ssl: true, open_timeout: 3, read_timeout: 3) { |http| http.request(request) }
+      end
+      raise Error, "company profile unavailable" unless response.is_a?(Net::HTTPSuccess)
+
+      quotes = JSON.parse(response.body)["quotes"]
+      quote = quotes.find { |candidate| candidate["symbol"] == provider_symbol } if quotes.is_a?(Array)
+      profile = (quote || {}).slice("sector", "industry").select { |_, value| value.is_a?(String) && value.present? }
+      snapshot.with(metrics: snapshot.metrics.merge(profile))
+    rescue Error, ArgumentError, JSON::ParserError, SocketError, SystemCallError, Timeout::Error => error
+      Rails.logger.warn(event: "company_profile_unavailable", symbol: snapshot.symbol, error_class: error.class.name)
+      snapshot
+    end
+
+    def series(rows, provider_key)
+      rows.find { |row| row[provider_key].is_a?(Array) }&.fetch(provider_key)&.compact || []
+    end
+
+    def add_derived_metrics!(metrics, rows)
+      depreciation = series(rows, DEPRECIATION).last&.dig("reportedValue", "raw")
+      if metrics["operating_income_ttm"] && depreciation.is_a?(Numeric)
+        metrics["ebitda_ttm"] ||= metrics["operating_income_ttm"] + depreciation
+      end
+      metrics["revenue_growth"] = QUARTERLY_REVENUE.lazy.filter_map { |key| yearly_growth(series(rows, key)) }.first
+      metrics["ebitda_margin"] = ratio(metrics["ebitda_ttm"], metrics["revenue_ttm"])
+      metrics["return_on_assets"] = ratio(metrics["net_income_ttm"], metrics["total_assets"])
+      metrics["return_on_equity"] = ratio(metrics["net_income_ttm"], metrics["stockholders_equity"])
       metrics["gross_margin"] = ratio(metrics["gross_profit_ttm"], metrics["revenue_ttm"])
       metrics["operating_margin"] = ratio(metrics["operating_income_ttm"], metrics["revenue_ttm"])
       metrics["net_margin"] = ratio(metrics["net_income_ttm"], metrics["revenue_ttm"])
       metrics["current_ratio"] = ratio(metrics["current_assets"], metrics["current_liabilities"])
       metrics["debt_to_equity"] = ratio(metrics["total_debt"], metrics["stockholders_equity"])
-      metrics.compact!
+    end
+
+    # Compares the latest quarter with the same quarter a year earlier.
+    def yearly_growth(quarters)
+      latest = quarters.last
+      return unless latest
+
+      year_ago = Date.iso8601(latest["asOfDate"].to_s).prev_year
+      previous = quarters.find { |quarter| (Date.iso8601(quarter["asOfDate"].to_s) - year_ago).abs <= 20 }
+      base = previous&.dig("reportedValue", "raw")
+      growth = ratio(latest.dig("reportedValue", "raw"), base)
+      growth - 1 if growth && base.positive?
+    rescue Date::Error
+      nil
+    end
+
+    def add_valuation_metrics!(metrics, quote, reported_pe)
+      market_cap = metrics["market_cap"] ||= estimated_market_cap(metrics, quote, reported_pe)
+      return unless market_cap && quote["currency"] == metrics["financialCurrency"]
+
+      metrics["trailing_pe_ratio"] ||= ratio(market_cap, metrics["net_income_ttm"]) if metrics["net_income_ttm"]&.positive?
+      metrics["price_to_sales"] = ratio(market_cap, metrics["revenue_ttm"])
+      metrics["price_to_book"] = ratio(market_cap, metrics["stockholders_equity"]) if metrics["stockholders_equity"]&.positive?
+      return unless metrics["total_debt"] && metrics["cash_and_equivalents"]
+
+      metrics["enterprise_value"] = market_cap + metrics["total_debt"] - metrics["cash_and_equivalents"]
+      metrics["ev_to_sales"] = ratio(metrics["enterprise_value"], metrics["revenue_ttm"])
+      metrics["ev_to_ebitda"] = ratio(metrics["enterprise_value"], metrics["ebitda_ttm"]) if metrics["ebitda_ttm"]&.positive?
+    end
+
+    # Share counts do not always match the quoted security: TSM trades as a five-share receipt and BRK.B reports
+    # class A equivalents. The estimate is kept only when it agrees with the P/E ratio the provider last reported.
+    def estimated_market_cap(metrics, quote, reported_pe)
+      price, shares, income = quote["regularMarketPrice"], metrics["shares_outstanding"], metrics["net_income_ttm"]
+      return unless [ price, shares, income, reported_pe ].all? { |value| value.is_a?(Numeric) && value.positive? }
+      return unless quote["currency"] == metrics["financialCurrency"]
+
+      estimate = price * shares
+      estimate.round if (estimate / income / reported_pe).between?(0.5, 2)
     end
 
     def ratio(numerator, denominator)

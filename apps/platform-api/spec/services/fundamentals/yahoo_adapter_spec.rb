@@ -54,7 +54,49 @@ RSpec.describe Fundamentals::YahooAdapter do
 
     expect(metrics).to include("market_cap" => 3_200_000_000_000, "revenue_ttm" => 400_000_000_000,
       "net_income_ttm" => 100_000_000_000, "net_margin" => 0.25, "current_ratio" => 1.5)
-    expect(transport.requests.length).to eq(2)
+    expect(transport.requests.length).to eq(3)
+  end
+
+  describe "metrics the provider no longer publishes" do
+    def metrics_for(quote:, series:, profile: { quotes: [] })
+      rows = series.map do |type, values|
+        { type => values.map { |date, raw| { asOfDate: date, currencyCode: "USD", reportedValue: { raw: raw } } } }
+      end
+      bodies = [ { spark: { result: [ { symbol: "AAPL", response: [ { meta: quote } ] } ] } },
+        { timeseries: { result: rows } }, profile ].map(&:to_json)
+      described_class.new(transport: FakeFundamentalsTransport.new(bodies: bodies)).fetch(symbol: "AAPL").metrics
+    end
+
+    let(:quote) { { regularMarketPrice: 20.0, currency: "USD" } }
+    let(:series) do
+      { trailingTotalRevenue: [ [ "2026-09-30", 1_000 ] ], trailingNetIncome: [ [ "2026-09-30", 100 ] ],
+        trailingOperatingIncome: [ [ "2026-09-30", 150 ] ], trailingDepreciationAndAmortization: [ [ "2026-09-30", 50 ] ],
+        quarterlyTotalAssets: [ [ "2026-09-30", 2_000 ] ], quarterlyStockholdersEquity: [ [ "2026-09-30", 500 ] ],
+        quarterlyTotalDebt: [ [ "2026-09-30", 300 ] ], quarterlyCashAndCashEquivalents: [ [ "2026-09-30", 100 ] ],
+        quarterlyOrdinarySharesNumber: [ [ "2026-09-30", 100 ] ], quarterlyPeRatio: [ [ "2026-09-30", 18.0 ] ],
+        quarterlyOperatingRevenue: [ [ "2025-09-30", 200 ], [ "2025-12-31", 230 ], [ "2026-09-30", 250 ] ] }
+    end
+
+    it "derives valuation, returns, and growth from reported inputs" do
+      expect(metrics_for(quote: quote, series: series)).to include("market_cap" => 2_000, "trailing_pe_ratio" => 20.0,
+        "price_to_sales" => 2.0, "price_to_book" => 4.0, "enterprise_value" => 2_200, "ev_to_sales" => 2.2,
+        "ebitda_ttm" => 200, "ev_to_ebitda" => 11.0, "ebitda_margin" => 0.2, "return_on_assets" => 0.05,
+        "return_on_equity" => 0.2, "revenue_growth" => 0.25)
+    end
+
+    it "omits valuation when the share count does not describe the quoted security" do
+      receipt = series.merge(quarterlyOrdinarySharesNumber: [ [ "2026-09-30", 500 ] ])
+      expect(metrics_for(quote: quote, series: receipt).keys)
+        .not_to include("market_cap", "trailing_pe_ratio", "enterprise_value")
+      expect(metrics_for(quote: quote.merge(currency: "CAD"), series: series)).not_to include("market_cap")
+    end
+
+    it "adds the sector and industry of the exact listing" do
+      profile = { quotes: [ { symbol: "AAPL.MX", sector: "Wrong" },
+        { symbol: "AAPL", sector: "Technology", industry: "Consumer Electronics" } ] }
+      expect(metrics_for(quote: quote, series: series, profile: profile))
+        .to include("sector" => "Technology", "industry" => "Consumer Electronics")
+    end
   end
 
   it "falls back to operating revenue so margins survive a missing total revenue series" do
