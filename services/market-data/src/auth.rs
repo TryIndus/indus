@@ -19,6 +19,30 @@ struct Claims {
     sub: String,
     #[allow(dead_code)]
     exp: u64,
+    aud: Option<Audience>,
+    client_id: Option<String>,
+    token_use: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Audience {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Claims {
+    /// Cognito access tokens carry no `aud`; they name the app client in `client_id`.
+    fn is_for(&self, audience: &str) -> bool {
+        match &self.aud {
+            Some(Audience::One(value)) => value == audience,
+            Some(Audience::Many(values)) => values.iter().any(|value| value == audience),
+            None => {
+                self.token_use.as_deref() == Some("access")
+                    && self.client_id.as_deref() == Some(audience)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -127,15 +151,15 @@ impl JwtAuthenticator {
         algorithm: Algorithm,
     ) -> Result<Principal, AuthError> {
         let mut validation = Validation::new(algorithm);
-        validation.set_audience(&[&self.audience]);
+        validation.validate_aud = false;
         validation.set_issuer(&[&self.issuer]);
         validation.required_spec_claims =
-            HashSet::from(["exp".into(), "iss".into(), "sub".into(), "aud".into()]);
+            HashSet::from(["exp".into(), "iss".into(), "sub".into()]);
         validation.leeway = 30;
         let claims = decode::<Claims>(token, key, &validation)
             .map_err(|_| AuthError::Invalid)?
             .claims;
-        if claims.sub.trim().is_empty() {
+        if claims.sub.trim().is_empty() || !claims.is_for(&self.audience) {
             return Err(AuthError::Invalid);
         }
         Ok(Principal {
@@ -292,5 +316,49 @@ mod tests {
         })
         .await;
         assert!(matches!(insecure, Err(AuthError::Configuration(_))));
+    }
+
+    #[tokio::test]
+    async fn accepts_only_cognito_access_tokens_for_this_client() {
+        let secret = b"local-test-secret-that-is-not-production";
+        let authenticator = JwtAuthenticator::new(&AuthConfig {
+            issuer: "https://identity.example".into(),
+            audience: "indus-web".into(),
+            jwks_url: None,
+            hs256_secret: Some(String::from_utf8(secret.to_vec()).unwrap()),
+        })
+        .await
+        .unwrap();
+
+        for (token_use, client_id, accepted) in [
+            (Some("access"), Some("indus-web"), true),
+            (Some("access"), Some("another-client"), false),
+            (Some("access"), None, false),
+            (Some("refresh"), Some("indus-web"), false),
+            (None, Some("indus-web"), false),
+        ] {
+            let token = encode(
+                &Header::new(Algorithm::HS256),
+                &serde_json::json!({
+                    "sub": "user-1",
+                    "iss": "https://identity.example",
+                    "exp": (Utc::now() + Duration::minutes(5)).timestamp(),
+                    "token_use": token_use,
+                    "client_id": client_id,
+                }),
+                &EncodingKey::from_secret(secret),
+            )
+            .unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+            );
+            assert_eq!(
+                authenticator.authenticate(&headers).await.is_ok(),
+                accepted,
+                "token_use {token_use:?}, client_id {client_id:?}"
+            );
+        }
     }
 }
