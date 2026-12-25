@@ -37,6 +37,18 @@ RSpec.describe Fundamentals::YahooAdapter do
     expect(transport.request["User-Agent"]).to eq("Indus/1.0")
   end
 
+  it "converts prices quoted in pence to pounds" do
+    body = { spark: { result: [ { symbol: "SHEL.L", response: [ { meta: {
+      regularMarketPrice: 3836.0, fiftyTwoWeekHigh: 4000, regularMarketVolume: 500, currency: "GBp"
+    } } ] } ] } }.to_json
+
+    metrics = described_class.new(transport: FakeFundamentalsTransport.new(body: body))
+      .fetch_many(symbols: [ "SHEL.L" ], timeout: 5).fetch("SHEL.L").metrics
+
+    expect(metrics).to eq("regularMarketPrice" => 38.36, "fiftyTwoWeekHigh" => 40.0, "regularMarketVolume" => 500,
+      "currency" => "GBP")
+  end
+
   it "adds income, balance-sheet, cash-flow, valuation, and derived metrics" do
     quote = { spark: { result: [ { symbol: "AAPL", response: [ { meta: {
       regularMarketPrice: 218.27, shortName: "Apple Inc."

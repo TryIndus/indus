@@ -73,6 +73,21 @@ RSpec.describe MarketHistory::YahooAdapter do
     expect(bars.last).to include(timestamp: "2026-12-21T05:00:00Z", open: 3.0, high: 3.0, low: 2.0, close: 2.0, volume: 20)
   end
 
+  it "keeps the only weekly bar of a new listing" do
+    transport = FakeHistoryTransport.new(body: chart_body([ 1_700_000_000 ], [ 12.5 ]))
+
+    expect(described_class.new(transport: transport).fetch(symbol: "NEWCO", range: "5y").bars.pluck(:close)).to eq([ 12.5 ])
+  end
+
+  it "converts prices quoted in pence to pounds" do
+    transport = FakeHistoryTransport.new(body: chart_body([ 1_700_000_000 ], [ 3836 ], meta: { currency: "GBp" }))
+
+    snapshot = described_class.new(transport: transport).fetch(symbol: "SHEL.L")
+
+    expect(snapshot.currency).to eq("GBP")
+    expect(snapshot.bars.first).to include(open: 38.36, high: 38.36, low: 38.36, close: 38.36, volume: 10)
+  end
+
   it "reports the end of history instead of an outage when no older bars exist" do
     adapter = described_class.new(transport: rejecting_transport(Net::HTTPUnprocessableEntity, "422"))
 

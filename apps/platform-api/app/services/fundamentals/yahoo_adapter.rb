@@ -7,6 +7,9 @@ module Fundamentals
     TIMESERIES_ENDPOINT = "https://query1.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries".freeze
     SEARCH_ENDPOINT = "https://query1.finance.yahoo.com/v1/finance/search".freeze
     MAX_BATCH_SIZE = 25
+    QUOTE_FIELDS = %w[regularMarketPrice regularMarketChangePercent regularMarketDayHigh regularMarketDayLow
+      regularMarketVolume fiftyTwoWeekHigh fiftyTwoWeekLow shortName currency].freeze
+    PRICE_FIELDS = %w[regularMarketPrice regularMarketDayHigh regularMarketDayLow fiftyTwoWeekHigh fiftyTwoWeekLow].freeze
     DEFAULT_TIMEOUT = 10
     # Yahoo often omits total revenue; operating revenue then stands in for it. Earlier entries win.
     TIMESERIES_METRICS = {
@@ -74,10 +77,7 @@ module Fundamentals
         next [] unless meta.is_a?(Hash)
 
         requested.fetch(quote["symbol"].to_s.upcase, []).map do |symbol|
-          [ symbol, FundamentalsSnapshot.new(symbol: symbol, as_of: as_of,
-            metrics: meta.slice("regularMarketPrice", "regularMarketChangePercent", "regularMarketDayHigh",
-              "regularMarketDayLow", "regularMarketVolume", "fiftyTwoWeekHigh", "fiftyTwoWeekLow", "shortName",
-              "currency"),
+          [ symbol, FundamentalsSnapshot.new(symbol: symbol, as_of: as_of, metrics: quote_metrics(meta),
             source_reference: "yahoo:spark:#{symbol}") ]
         end
       end.to_h
@@ -86,6 +86,14 @@ module Fundamentals
     end
 
     private
+
+    def quote_metrics(meta)
+      currency = meta["currency"]
+      metrics = meta.slice(*QUOTE_FIELDS)
+      PRICE_FIELDS.each { |field| metrics[field] = YahooCurrency.amount(metrics[field], currency) if metrics.key?(field) }
+      metrics["currency"] = YahooCurrency.code(currency) if currency
+      metrics
+    end
 
     def enrich(snapshot)
       uri = URI("#{TIMESERIES_ENDPOINT}/#{URI.encode_www_form_component(YahooSymbol.to_provider(snapshot.symbol))}")

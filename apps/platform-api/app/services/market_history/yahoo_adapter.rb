@@ -46,7 +46,7 @@ module MarketHistory
       bars = bars.select { |bar| bar[:timestamp] < before.utc.iso8601 } if before
       raise FundamentalsProvider::NotFound, "symbol history not found" if bars.empty?
 
-      currency = result.dig("meta", "currency").to_s.upcase
+      currency = YahooCurrency.code(result.dig("meta", "currency").to_s).upcase
       currency = "USD" unless currency.match?(/\A[A-Z]{3}\z/)
       timezone = result.dig("meta", "exchangeTimezoneName").to_s
       timezone = "UTC" unless timezone.match?(/\A[A-Za-z0-9_+\-\/]{1,64}\z/)
@@ -78,10 +78,11 @@ module MarketHistory
         raise FundamentalsProvider::Error, "market history provider returned invalid data"
       end
 
+      currency = result.dig("meta", "currency")
       timestamps.zip(*series).filter_map do |timestamp, *prices, volume|
         next unless [ timestamp, *prices ].all? { |value| value.is_a?(Numeric) && value.finite? }
 
-        open, high, low, close = prices
+        open, high, low, close = prices.map { |price| YahooCurrency.amount(price, currency) }
         { timestamp: Time.at(timestamp).utc.iso8601, open: open, high: high, low: low, close: close, volume: volume.to_i }
       end
     end
@@ -89,7 +90,7 @@ module MarketHistory
     # Yahoo appends today's trading as its own bar after the current week's bar.
     def fold_live_week(bars)
       *earlier, week, live = bars
-      return bars unless week && Time.iso8601(live[:timestamp]) - Time.iso8601(week[:timestamp]) < 6.days
+      return bars unless live && Time.iso8601(live[:timestamp]) - Time.iso8601(week[:timestamp]) < 6.days
 
       earlier << week.merge(high: [ week[:high], live[:high] ].max, low: [ week[:low], live[:low] ].min,
         close: live[:close], volume: week[:volume] + live[:volume])
