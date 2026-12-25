@@ -28,7 +28,7 @@ module Instruments
         type = instrument_type(quote["quoteType"])
         name = quote["shortname"] || quote["longname"]
         symbol = quote["symbol"].to_s.upcase
-        symbol = YahooSymbol.crypto_pair(symbol) if type == "crypto"
+        symbol = type == "crypto" ? YahooSymbol.crypto_pair(symbol) : YahooSymbol.share_class(symbol)
         next unless type && name.present? && symbol.match?(/\A[A-Z0-9]+(?:[.\/-][A-Z0-9]+)?\z/)
 
         { symbol: symbol, name: name.to_s.byteslice(0, 200), instrument_type: type,

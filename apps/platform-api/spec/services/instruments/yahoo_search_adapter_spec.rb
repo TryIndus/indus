@@ -48,14 +48,14 @@ RSpec.describe Instruments::YahooSearchAdapter do
     expect(query).to include("q" => " apple & bitcoin ", "quotesCount" => "4", "newsCount" => "0")
   end
 
-  it "returns crypto pairs in the slash-delimited form used by the live feed" do
+  it "returns crypto pairs and share classes in the Indus spelling" do
     body = { quotes: [ { symbol: "BTC-USD", shortname: "Bitcoin USD", quoteType: "CRYPTOCURRENCY" },
       { symbol: "BRK-B", shortname: "Berkshire Hathaway", quoteType: "EQUITY" } ] }.to_json
     transport = FakeSearchTransport.new(body)
 
     result = described_class.new(transport: transport).search(query: "btc/usd", limit: 5)
 
-    expect(result.pluck(:symbol)).to eq([ "BTC/USD", "BRK-B" ])
+    expect(result.pluck(:symbol)).to eq([ "BTC/USD", "BRK.B" ])
     expect(URI.decode_www_form(transport.request.uri.query).to_h).to include("q" => "BTC-USD")
   end
 
