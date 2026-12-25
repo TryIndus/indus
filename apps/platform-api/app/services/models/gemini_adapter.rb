@@ -7,6 +7,9 @@ module Models
     DEFAULT_OUTPUT_TOKENS = 2048
     # Reports and full metric batches do not fit in the default budget and would be cut off mid-JSON.
     OUTPUT_TOKENS = { "research_report" => 8192, "metric_explanations" => 8192 }.freeze
+    DEFAULT_READ_TIMEOUT = 30
+    # The answer arrives only when it is complete. Stay below the report activity's 60-second heartbeat timeout.
+    READ_TIMEOUTS = { "research_report" => 50 }.freeze
 
     def self.from_env
       new(api_key: ENV.fetch("GEMINI_API_KEY"), model: ENV.fetch("GEMINI_MODEL", DEFAULT_MODEL))
@@ -29,7 +32,8 @@ module Models
       request.body = { system_instruction: { parts: [ { text: system_instruction(purpose) } ] },
         contents: [ { role: "user", parts: [ { text: prompt } ] } ],
         generationConfig: generation_config }.to_json
-      response = @transport.start(uri.host, uri.port, use_ssl: true, open_timeout: 3, read_timeout: 30) { |http| http.request(request) }
+      response = @transport.start(uri.host, uri.port, use_ssl: true, open_timeout: 3,
+        read_timeout: READ_TIMEOUTS.fetch(purpose, DEFAULT_READ_TIMEOUT)) { |http| http.request(request) }
       unless response.is_a?(Net::HTTPSuccess)
         category = response.code.to_i == 429 ? :rate_limited : :unavailable
         raise ModelGateway::Error.new(category, "model provider request failed")
