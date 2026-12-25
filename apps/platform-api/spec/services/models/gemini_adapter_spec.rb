@@ -42,9 +42,9 @@ RSpec.describe Models::GeminiAdapter do
     adapter = described_class.new(api_key: "key", model: "gemini-test", transport: transport)
 
     adapter.generate(prompt: "hello", purpose: "financial_chat")
-    expect(transport.options).to include(read_timeout: 30)
+    expect(transport.options).to include(read_timeout: 20)
     adapter.generate(prompt: "hello", purpose: "research_report")
-    expect(transport.options).to include(read_timeout: 50)
+    expect(transport.options).to include(read_timeout: 27)
   end
 
   it "fails closed when the provider returns no content" do
@@ -71,6 +71,51 @@ RSpec.describe Models::GeminiAdapter do
           expect(error.category).to eq(category)
           expect(error.message).not_to include("sensitive")
         }
+    end
+  end
+
+  describe "falling back to a second model" do
+    def adapter_for(outcomes, requested)
+      success = fixture
+      transport = Object.new
+      transport.define_singleton_method(:start) do |*, **, &block|
+        http = Object.new
+        http.define_singleton_method(:request) do |request|
+          model = request.path[%r{models/([^:]+):}, 1]
+          requested << model
+          outcome = outcomes.fetch(model)
+          raise outcome if outcome.is_a?(Class)
+
+          response = Net::HTTPResponse::CODE_TO_OBJ.fetch(outcome).new("1.1", outcome, "response")
+          response.instance_variable_set(:@read, true)
+          response.body = success
+          response
+        end
+        block.call(http)
+      end
+      described_class.new(api_key: "key", model: "main", fallback_model: "backup", transport: transport)
+    end
+
+    it "answers with the second model when the first is busy, out of quota, or too slow" do
+      [ "503", "429", Net::ReadTimeout ].each do |outcome|
+        requested = []
+        result = adapter_for({ "main" => outcome, "backup" => "200" }, requested).generate(prompt: "hello", purpose: "test")
+
+        expect(result.model).to eq("backup")
+        expect(requested).to eq(%w[main backup])
+      end
+    end
+
+    it "does not repeat a request the provider rejected" do
+      requested = []
+      expect { adapter_for({ "main" => "400", "backup" => "200" }, requested).generate(prompt: "hello", purpose: "test") }
+        .to raise_error(ModelGateway::Error, /HTTP 400/)
+      expect(requested).to eq(%w[main])
+    end
+
+    it "reports the failure when both models are unavailable" do
+      expect { adapter_for({ "main" => "503", "backup" => Net::ReadTimeout }, []).generate(prompt: "hello", purpose: "test") }
+        .to raise_error(ModelGateway::Error) { |error| expect(error.category).to eq(:unavailable) }
     end
   end
 
