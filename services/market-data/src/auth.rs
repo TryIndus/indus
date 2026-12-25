@@ -153,8 +153,7 @@ impl JwtAuthenticator {
         let mut validation = Validation::new(algorithm);
         validation.validate_aud = false;
         validation.set_issuer(&[&self.issuer]);
-        validation.required_spec_claims =
-            HashSet::from(["exp".into(), "iss".into(), "sub".into()]);
+        validation.required_spec_claims = HashSet::from(["exp".into(), "iss".into(), "sub".into()]);
         validation.leeway = 30;
         let claims = decode::<Claims>(token, key, &validation)
             .map_err(|_| AuthError::Invalid)?
