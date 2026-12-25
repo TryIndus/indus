@@ -16,16 +16,23 @@ class ModelGateway
     }
   }.freeze
   SIGNALS = %w[positive caution negative neutral].freeze
-  METRIC_INSTRUCTIONS = "For each requested metric, write one or two compact plain-language sentences under 420 " \
+  METRIC_INSTRUCTIONS = "Return exactly one explanation for every requested metric. For each, write one or two compact plain-language sentences under 420 " \
     "characters. Say what the supplied value shows, connect it to another supplied metric, and note the main limitation " \
     "of reading it alone. Margins are fractions (0.25 means 25%); current_ratio and debt_to_equity are multiples. Write " \
     "large amounts compactly and never print raw field names. Never invent industry averages, peers, trends, causes, or " \
     "forecasts. Set signal to positive, caution, or negative only when the supplied metrics support it; otherwise use " \
     "neutral.".freeze
+  REPORT_INSTRUCTIONS = "Write the content as a 500 to 800 word research report in plain text without Markdown. Use these " \
+    "headings, each on its own line with a blank line before it: Overview, Valuation, Profitability, Growth and cash flow, " \
+    "Balance sheet, Risks, What to check next. Leave out a section the evidence cannot support, and say what is missing. " \
+    "Margins, growth, and returns are fractions; write them as percentages (0.25 means 25%). Write large amounts compactly " \
+    "and never print raw field names. Explain what the figures mean together instead of listing them, and draw risks from " \
+    "the figures themselves. Never invent peers, industry averages, news, or forecasts. The summary is two or three sentences with the main conclusion. List " \
+    "the key factual claims, at most 12, in claims.".freeze
   TASKS = {
-    "metric_explanations" => { prompt_version: "v3", evidence: %w[fundamentals], instructions: METRIC_INSTRUCTIONS },
+    "metric_explanations" => { prompt_version: "v4", evidence: %w[fundamentals], instructions: METRIC_INSTRUCTIONS },
     "financial_chat" => { prompt_version: "v2", evidence: %w[fundamentals portfolio] },
-    "research_report" => { prompt_version: "v1", evidence: %w[fundamentals portfolio] }
+    "research_report" => { prompt_version: "v2", evidence: %w[fundamentals portfolio], instructions: REPORT_INSTRUCTIONS }
   }.freeze
 
   def self.default
@@ -123,28 +130,29 @@ class ModelGateway
     false
   end
 
+  # Gemini rejects a schema whose nested length limits multiply into too many states, so the schema carries only the
+  # structure and allowlists. validate_payload! enforces lengths and counts.
   def response_schema(task, input, evidence)
-    sources = { type: "array", minItems: evidence.citations.any? ? 1 : 0,
-      maxItems: evidence.citations.any? ? 20 : 0, items: source_schema(evidence.citations) }
+    sources = { type: "array", items: source_schema(evidence.citations) }
+    sources[evidence.citations.any? ? :minItems : :maxItems] = evidence.citations.any? ? 1 : 0
     case task
     when "metric_explanations"
-      { type: "object", required: [ "explanations" ], properties: { explanations: { type: "array",
-        minItems: input.fetch(:metrics).length, maxItems: input.fetch(:metrics).length, items: { type: "object",
+      { type: "object", required: [ "explanations" ], properties: { explanations: { type: "array", items: { type: "object",
           required: %w[metric explanation signal sources], properties: { metric: { type: "string", enum: input.fetch(:metrics) },
-            explanation: { type: "string", minLength: 1, maxLength: 5_000 },
+            explanation: { type: "string" },
             signal: { type: "string", enum: SIGNALS }, sources: sources } } } } }
     when "financial_chat"
       { type: "object", required: %w[message sources], properties: {
         message: { type: "object", required: %w[role content], properties: {
-          role: { type: "string", enum: [ "assistant" ] }, content: { type: "string", minLength: 1, maxLength: 10_000 } } },
+          role: { type: "string", enum: [ "assistant" ] }, content: { type: "string" } } },
         sources: sources } }
     when "research_report"
       allowed = input.fetch(:evidence)
       { type: "object", required: %w[summary content claims], properties: {
-        summary: { type: "string", minLength: 1, maxLength: 10_000 }, content: { type: "string", minLength: 1 },
-        claims: { type: "array", minItems: 1, maxItems: 50, items: { type: "object", required: %w[text sources as_of],
-          properties: { text: { type: "string", minLength: 1, maxLength: 5_000 },
-            sources: { type: "array", minItems: 1, maxItems: 10,
+        summary: { type: "string" }, content: { type: "string" },
+        claims: { type: "array", minItems: 1, items: { type: "object", required: %w[text sources as_of],
+          properties: { text: { type: "string" },
+            sources: { type: "array", minItems: 1,
               items: { type: "string", enum: allowed.map { |source| source.fetch("source_id") }.uniq } },
             as_of: { type: "string", format: "date-time",
               enum: allowed.map { |source| source.fetch("as_of") }.uniq } } } } } }
