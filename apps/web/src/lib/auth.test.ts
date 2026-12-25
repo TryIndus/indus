@@ -13,11 +13,11 @@ describe('authentication adapter selection', () => {
     vi.stubGlobal('location', { origin: 'https://indus.test', assign })
     const auth = configuredAdapter()
     await auth.startGoogleSignIn('/company/AAPL')
-    return { auth, url: new URL(assign.mock.calls[0][0] as string) }
+    return { auth, assign, url: new URL(assign.mock.calls[0][0] as string) }
   }
 
   it('signs in with Google through a PKCE code exchange and keeps the session', async () => {
-    const { auth, url } = await startedGoogleSignIn()
+    const { auth, assign, url } = await startedGoogleSignIn()
     expect(auth.googleSignInAvailable).toBe(true)
     expect(url.origin + url.pathname).toBe('https://indus.auth.us-east-1.amazoncognito.com/oauth2/authorize')
     expect(Object.fromEntries(url.searchParams)).toMatchObject({ identity_provider: 'Google', response_type: 'code', client_id: 'example-client', redirect_uri: 'https://indus.test/auth/callback', scope: 'openid email profile', code_challenge_method: 'S256' })
@@ -38,7 +38,8 @@ describe('authentication adapter selection', () => {
     await expect(auth.accessToken()).resolves.toMatch(/^e30\./)
     await expect(auth.completeGoogleSignIn(query)).rejects.toThrow()
     expect(fetchMock).toHaveBeenCalledOnce()
-    await auth.signOut()
+    await expect(auth.signOut()).resolves.toBe(true)
+    expect(assign).toHaveBeenLastCalledWith('https://indus.auth.us-east-1.amazoncognito.com/logout?client_id=example-client&logout_uri=https%3A%2F%2Findus.test%2Fauth')
     await expect(auth.getUser()).resolves.toBeNull()
   })
 

@@ -90,8 +90,12 @@ class CognitoAuthAdapter implements AuthAdapter {
   }
 
   async signOut() {
-    this.pool.getCurrentUser()?.signOut()
-    return false
+    const user = this.pool.getCurrentUser()
+    user?.signOut()
+    // The hosted domain keeps its own session, which would sign the next Google user in as this one.
+    if (!this.hostedUi || !user?.getUsername().toLowerCase().startsWith('google_')) return false
+    window.location.assign(`${this.hostedUi}/logout?${new URLSearchParams({ client_id: this.pool.getClientId(), logout_uri: `${window.location.origin}/auth` })}`)
+    return true
   }
   async accessToken() { return (await this.passwordSession())?.getAccessToken().getJwtToken() ?? null }
 
