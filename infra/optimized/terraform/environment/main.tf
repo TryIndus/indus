@@ -433,6 +433,8 @@ resource "aws_instance" "host" {
     delete_on_termination = false
   }
   tags = merge(local.common_tags, { Name = "${local.name}-host" })
+  # A newer base image must not replace the running host during an unrelated apply.
+  lifecycle { ignore_changes = [ami] }
 }
 resource "aws_eip_association" "host" {
   allocation_id = aws_eip.host.id
