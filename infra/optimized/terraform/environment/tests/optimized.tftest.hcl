@@ -12,11 +12,9 @@ mock_provider "aws" {
 }
 
 variables {
-  account_id            = "111111111111"
-  vpc_cidr              = "10.52.0.0/16"
-  preview_domain_name   = "optimized.indus.example.com"
-  cognito_callback_urls = ["https://optimized.indus.example.com/auth/callback"]
-  cognito_logout_urls   = ["https://optimized.indus.example.com/auth"]
+  account_id          = "111111111111"
+  vpc_cidr            = "10.52.0.0/16"
+  preview_domain_name = "optimized.indus.example.com"
   ecr_repository_arns = {
     platform-api = "arn:aws:ecr:us-east-1:111111111111:repository/indus-optimized/platform-api"
   }
@@ -51,6 +49,10 @@ run "single_host_cost_profile" {
   assert {
     condition     = aws_cognito_user_pool_client.web.supported_identity_providers == toset(["COGNITO", "Google"])
     error_message = "The web client must offer password and Google sign-in."
+  }
+  assert {
+    condition     = tolist(aws_cognito_user_pool_client.web.callback_urls) == tolist(["https://tryindus.ca/auth/callback"]) && tolist(aws_cognito_user_pool_client.web.logout_urls) == tolist(["https://tryindus.ca/auth"])
+    error_message = "Google sign-in must return only to the public site."
   }
   assert {
     condition     = length(aws_cognito_user_pool.this.email_configuration) == 0 && length(aws_ses_domain_identity.cognito) == 0

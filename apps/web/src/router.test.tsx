@@ -82,6 +82,18 @@ describe('application routing', () => {
     expect(await screen.findByRole('heading', { name: 'Continue your research.' })).toBeVisible()
   })
 
+  it('leaves the page root empty while a session is renewed, so the loading message in index.css shows', async () => {
+    const value = context(true)
+    let finishRenewal = () => {}
+    value.auth.getUser = vi.fn(() => new Promise<{ id: string; email: string }>(resolve => { finishRenewal = () => resolve({ id: 'user-1', email: 'user@example.test' }) }))
+    const router = makeRouter(value, createMemoryHistory({ initialEntries: ['/settings'] }))
+    const { container } = render(<AppContextProvider value={value}><QueryClientProvider client={value.queryClient}><RouterProvider router={router} /></QueryClientProvider></AppContextProvider>)
+    await waitFor(() => expect(value.auth.getUser).toHaveBeenCalled())
+    expect(container).toBeEmptyDOMElement()
+    await act(async () => finishRenewal())
+    expect(await screen.findByRole('heading', { name: 'Settings' })).toBeVisible()
+  })
+
   it('supports embedded Cognito account and recovery flows', async () => {
     let passwordAuthenticated = false
     const passwordSignIn = vi.fn(async () => { passwordAuthenticated = true })
@@ -346,6 +358,8 @@ describe('application routing', () => {
     fireEvent.click(margin)
     expect(await screen.findByText('A quarter of revenue becomes profit.')).toBeVisible()
     expect(screen.getByText('Positive')).toBeVisible()
+    fireEvent.scroll(window)
+    expect(screen.getByText('A quarter of revenue becomes profit.')).toBeVisible()
     fireEvent.keyDown(window, { key: 'Escape' })
     expect(screen.queryByText('A quarter of revenue becomes profit.')).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /AI insight: Market Cap/ }))
