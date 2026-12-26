@@ -49,6 +49,14 @@ run "single_host_cost_profile" {
     error_message = "The optimized Cognito client must avoid revealing account existence."
   }
   assert {
+    condition     = aws_cognito_user_pool_client.web.supported_identity_providers == toset(["COGNITO", "Google"])
+    error_message = "The web client must offer password and Google sign-in."
+  }
+  assert {
+    condition     = length(aws_cognito_user_pool.this.email_configuration) == 0 && length(aws_ses_domain_identity.cognito) == 0
+    error_message = "Cognito must keep its default email sender unless branded email is enabled."
+  }
+  assert {
     condition     = aws_db_instance.this.multi_az == false
     error_message = "Optimized RDS must remain a single-AZ instance."
   }

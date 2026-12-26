@@ -43,14 +43,16 @@ test.describe('Chromium full-stack journeys', () => {
     await expect(page).toHaveURL(/\/auth(?:\?.*)?$/)
     await expect(page.getByRole('heading', { name: 'Continue your research.' })).toBeVisible()
 
-    const summary = page.waitForResponse(response =>
-      response.url() === `${apiUrl}/v1/market/summary` && response.request().method() === 'GET')
+    await page.getByRole('button', { name: 'Sign in with password' }).click()
     await page.getByLabel('Email').fill('investor@example.test')
     await page.locator('input[autocomplete="current-password"]').fill('Password123!Secure')
-    await page.getByRole('button', { name: 'Sign in' }).click()
+    await page.getByRole('button', { name: 'Sign in', exact: true }).click()
 
+    await expect(page).toHaveURL(/\/reports$/)
+    const summary = page.waitForResponse(response =>
+      response.url() === `${apiUrl}/v1/market/summary` && response.request().method() === 'GET')
+    await page.getByRole('link', { name: 'Dashboard' }).click()
     expect((await summary).status()).toBe(200)
-    await expect(page).toHaveURL(/\/dashboard$/)
     await expect(page.getByRole('heading', { name: 'Company research' })).toBeVisible()
     await expect(page.getByText('SPY', { exact: true })).toBeVisible()
 
@@ -62,8 +64,16 @@ test.describe('Chromium full-stack journeys', () => {
     await expect(page).toHaveURL(/\/auth(?:\?.*)?$/)
   })
 
+  test('returns from Google sign-in to the page the user asked for', async ({ page }) => {
+    await page.goto('/reports')
+    await page.getByRole('button', { name: 'Sign in with Google' }).click()
+    await expect(page).toHaveURL(/\/reports$/)
+    await expect(page.getByRole('heading', { name: 'Reports', exact: true })).toBeVisible()
+  })
+
   test('keeps email confirmation inside the Indus sign-in experience', async ({ page }) => {
     await page.goto('/auth')
+    await page.getByRole('button', { name: 'Sign in with password' }).click()
     await page.getByRole('button', { name: 'Create an account' }).click()
     await page.getByLabel('First name').fill('Avery')
     await page.getByLabel('Last name').fill('Investor')
@@ -82,6 +92,7 @@ test.describe('Chromium full-stack journeys', () => {
 
   test('lets a user request a replacement confirmation code without leaving Indus', async ({ page }) => {
     await page.goto('/auth')
+    await page.getByRole('button', { name: 'Sign in with password' }).click()
     await page.getByRole('button', { name: 'Confirm your email' }).click()
     await expect(page.getByLabel('Email')).toBeFocused()
     await page.getByLabel('Email').fill('investor@example.test')
@@ -114,7 +125,7 @@ test.describe('Chromium full-stack journeys', () => {
     await page.getByRole('link', { name: /TSLA/ }).click()
     await expect(page.getByRole('heading', { name: 'TSLA' })).toBeVisible()
     await expect(page.getByText('Market Cap')).toBeVisible()
-    await expect(page.getByRole('img', { name: 'TSLA one-year closing price chart' })).toBeVisible()
+    await expect(page.getByRole('region', { name: 'TSLA price chart' })).toBeVisible()
     await expect(page.getByText(/TSLA Holdings is trading at/)).toBeVisible()
     const generated = page.waitForResponse(response =>
       response.url() === `${apiUrl}/v1/chat` && response.request().method() === 'POST')
@@ -123,7 +134,7 @@ test.describe('Chromium full-stack journeys', () => {
     expect(generatedResponse.status()).toBe(200)
     expect(generatedResponse.request().headers()['idempotency-key']).toMatch(/^[0-9a-f-]{36}$/)
     await expect(page.getByText('TSLA has an evidence-backed research brief.')).toBeVisible()
-    await expect(page.getByText(/Yahoo Finance quote \(TSLA\)/)).toBeVisible()
+    await expect(page.getByText(/^Sources?:/)).toHaveCount(0)
 
     await page.goto('/favorites')
     const deleted = page.waitForResponse(response =>
@@ -160,6 +171,9 @@ test.describe('Chromium full-stack journeys', () => {
     await page.reload()
     await expect(page.getByText('cancelled', { exact: true })).toBeVisible()
     await expect(page.getByRole('button', { name: 'Cancel' })).toHaveCount(0)
+
+    await page.getByRole('link', { name: /AAPL research report/ }).click()
+    await expect(page.getByText('This report was cancelled')).toBeVisible()
   })
 
   test('searches equities and slash-delimited crypto through the Rails provider boundary', async ({ context, page }) => {
@@ -175,7 +189,21 @@ test.describe('Chromium full-stack journeys', () => {
     await expect(bitcoin).toBeVisible()
     await bitcoin.click()
     await expect(page.getByRole('heading', { name: 'BTC/USD' })).toBeVisible()
-    await expect(page.getByRole('img', { name: 'BTC/USD one-year closing price chart' })).toBeVisible()
+    const chart = page.getByRole('region', { name: 'BTC/USD price chart' })
+    await expect(chart.locator('canvas').first()).toBeVisible()
+    // The chart reads out the bar under the pointer, and the latest one when the pointer is elsewhere.
+    await page.mouse.move(0, 0)
+    await expect(chart.getByText('$200.00')).toBeVisible()
+    await chart.getByRole('button', { name: '1Y' }).click()
+    await expect(chart.getByRole('button', { name: '1Y' })).toHaveAttribute('aria-pressed', 'true')
+    await expect(chart.getByText('$200.00')).toBeVisible()
+    await page.getByRole('button', { name: /^AI insight: Market Cap/ }).click()
+    await expect(page.getByText('An evidence-backed insight for BTC/USD.')).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(page.getByText('An evidence-backed insight for BTC/USD.')).toBeHidden()
+
+    await page.goto('/company/BRK.B')
+    await expect(page.getByText('BRK.B Holdings', { exact: true })).toBeVisible()
   })
 
   test('keeps unauthenticated and cross-tenant Rails boundaries closed', async ({ request }) => {
@@ -243,9 +271,12 @@ test.describe('Chromium full-stack journeys', () => {
   })
 
   test('has no serious accessibility violations on public and authenticated surfaces', async ({ context, page }) => {
-    await page.goto('/auth')
-    const publicResults = await new AxeBuilder({ page }).analyze()
-    expect(publicResults.violations.filter(item => ['serious', 'critical'].includes(item.impact ?? ''))).toEqual([])
+    for (const [path, heading] of [['/auth', 'Continue your research.'], ['/privacy', 'Privacy policy']] as const) {
+      await page.goto(path)
+      await expect(page.getByRole('heading', { name: heading })).toBeVisible()
+      const publicResults = await new AxeBuilder({ page }).analyze()
+      expect(publicResults.violations.filter(item => ['serious', 'critical'].includes(item.impact ?? ''))).toEqual([])
+    }
 
     await authenticate(context)
     await page.goto('/company/aapl')
@@ -256,7 +287,7 @@ test.describe('Chromium full-stack journeys', () => {
 
   test('keeps the compiled sign-in shell within its local load budget', async ({ page }) => {
     await page.goto('/auth')
-    await expect(page.getByRole('button', { name: 'Sign in' })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Sign in with Google' })).toBeVisible()
     const loadTime = await page.evaluate(() => {
       const navigation = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming
       return navigation.loadEventEnd - navigation.startTime

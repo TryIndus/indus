@@ -384,6 +384,7 @@ resource "aws_route53_record" "cognito_dkim" {
   ttl     = 300
   records = ["${aws_ses_domain_dkim.cognito[0].dkim_tokens[count.index]}.dkim.amazonses.com"]
 }
+# The Google provider is created in the Cognito console so its client secret stays out of Terraform state and plan artifacts.
 resource "aws_cognito_user_pool_client" "web" {
   name                                 = "web"
   user_pool_id                         = aws_cognito_user_pool.this.id
@@ -391,7 +392,7 @@ resource "aws_cognito_user_pool_client" "web" {
   prevent_user_existence_errors        = "ENABLED"
   enable_token_revocation              = true
   explicit_auth_flows                  = ["ALLOW_REFRESH_TOKEN_AUTH", "ALLOW_USER_SRP_AUTH"]
-  supported_identity_providers         = ["COGNITO"]
+  supported_identity_providers         = ["COGNITO", "Google"]
   allowed_oauth_flows_user_pool_client = true
   allowed_oauth_flows                  = ["code"]
   allowed_oauth_scopes                 = ["email", "openid", "profile"]
@@ -432,6 +433,8 @@ resource "aws_instance" "host" {
     delete_on_termination = false
   }
   tags = merge(local.common_tags, { Name = "${local.name}-host" })
+  # A newer base image must not replace the running host during an unrelated apply.
+  lifecycle { ignore_changes = [ami] }
 }
 resource "aws_eip_association" "host" {
   allocation_id = aws_eip.host.id

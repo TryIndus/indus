@@ -10,9 +10,14 @@ const links = [
 
 export function AppShell() {
 	const [open, setOpen] = useState(false)
-	const { auth } = useAppContext()
+	const { auth, queryClient } = useAppContext()
 	const router = useRouter()
-	const signOut = async () => { if (!(await auth.signOut())) await router.navigate({ to: '/auth' }) }
+	const signOut = async () => {
+		const redirecting = await auth.signOut()
+		if (!redirecting) await router.navigate({ to: '/auth' })
+		// The next person to sign in on this tab must not see this account's cached data.
+		queryClient.clear()
+	}
   return <div className="min-h-screen md:grid md:grid-cols-[16rem_1fr]">
     <a href="#main" className="fixed -top-20 left-4 z-50 rounded bg-primary px-4 py-2 text-primary-foreground focus:top-4">Skip to content</a>
     <header className="flex h-16 items-center justify-between border-b border-border/70 bg-background/85 px-5 backdrop-blur-xl md:hidden">

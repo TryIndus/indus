@@ -3,6 +3,7 @@ import { cleanup } from '@testing-library/react'
 import { afterEach, vi } from 'vitest'
 
 window.scrollTo = vi.fn()
+Element.prototype.scrollIntoView = vi.fn()
 
 const stored = new Map<string, string>()
 const memoryStorage: Storage = {

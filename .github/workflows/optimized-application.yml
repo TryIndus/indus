@@ -30,6 +30,7 @@ jobs:
       WEB_ORIGIN: ${{ vars.OPTIMIZED_WEB_ORIGIN }}
       COGNITO_AUTHORITY: ${{ vars.OPTIMIZED_COGNITO_AUTHORITY }}
       COGNITO_CLIENT_ID: ${{ vars.OPTIMIZED_COGNITO_CLIENT_ID }}
+      COGNITO_HOSTED_UI: ${{ vars.OPTIMIZED_COGNITO_HOSTED_UI }}
       INSTANCE_ID: ${{ vars.OPTIMIZED_INSTANCE_ID }}
       PLATFORM_API_SECRET_ARN: ${{ vars.OPTIMIZED_PLATFORM_API_SECRET_ARN }}
       MARKET_DATA_SECRET_ARN: ${{ vars.OPTIMIZED_MARKET_DATA_SECRET_ARN }}
@@ -43,6 +44,7 @@ jobs:
           [[ "$WEB_ORIGIN" =~ ^https://[a-z0-9.-]+$ ]]
           [[ "$COGNITO_AUTHORITY" =~ ^https://cognito-idp\.${AWS_REGION}\.amazonaws\.com/${AWS_REGION}_[A-Za-z0-9]+$ ]]
           [[ "$COGNITO_CLIENT_ID" =~ ^[a-z0-9]+$ ]]
+          [[ -z "$COGNITO_HOSTED_UI" || "$COGNITO_HOSTED_UI" =~ ^https://[a-z0-9-]+\.auth\.${AWS_REGION}\.amazoncognito\.com$ ]]
           if [[ "${{ inputs.action }}" == deploy ]]; then
             [[ "$INSTANCE_ID" =~ ^i-[a-f0-9]+$ ]]
             for arn in "$PLATFORM_API_SECRET_ARN" "$MARKET_DATA_SECRET_ARN" "$RESEARCH_WORKER_SECRET_ARN"; do [[ "$arn" =~ ^arn:aws:secretsmanager: ]] || exit 1; done
@@ -68,7 +70,8 @@ jobs:
             --build-arg "VITE_API_URL=$WEB_ORIGIN/api" \
             --build-arg "VITE_MARKET_STREAM_URL=$WEB_ORIGIN/stream" \
             --build-arg "VITE_COGNITO_AUTHORITY=$COGNITO_AUTHORITY" \
-            --build-arg "VITE_COGNITO_CLIENT_ID=$COGNITO_CLIENT_ID" .
+            --build-arg "VITE_COGNITO_CLIENT_ID=$COGNITO_CLIENT_ID" \
+            --build-arg "VITE_COGNITO_HOSTED_UI=$COGNITO_HOSTED_UI" .
           echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
       - name: Scan platform API image
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0

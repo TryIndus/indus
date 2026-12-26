@@ -39,10 +39,11 @@ describe('market stream adapter', () => {
 
   it('refreshes credentials and resumes from the last event after reconnecting', async () => {
     const first = eventPayload('event-1', 'AAPL', { bidPrice: '100', askPrice: '102' })
+    const oneSided = eventPayload('event-1b', 'AAPL', { bidPrice: '100', askPrice: '0' })
     const second = eventPayload('event-2', 'AAPL', { bidPrice: '102', askPrice: '104' })
     const request = vi.fn()
       .mockResolvedValueOnce(sseResponse([`id: event-1\nevent: quote\ndata: ${first}\n\n`]))
-      .mockResolvedValueOnce(sseResponse([`id: event-2\nevent: quote\ndata: ${second}\n\n`]))
+      .mockResolvedValueOnce(sseResponse([`event: quote\ndata: ${oneSided}\n\n`, `id: event-2\nevent: quote\ndata: ${second}\n\n`]))
     const accessToken = vi.fn()
       .mockResolvedValueOnce('token-1')
       .mockResolvedValueOnce('token-2')

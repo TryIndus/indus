@@ -50,6 +50,15 @@ jobs:
           docker run --rm --env INDUS_HOSTNAME=optimized.example.com indus-optimized-proxy:ci caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
           node --test scripts/optimized/*.test.mjs
           bash -n scripts/optimized/install-release.sh infra/optimized/runtime/bootstrap.sh
+      - name: Check that application containers can reach Valkey
+        shell: bash
+        run: |
+          set -euo pipefail
+          compose=(docker compose --env-file infra/optimized/runtime/release.env.example -f infra/optimized/runtime/compose.yaml)
+          "${compose[@]}" config --format json | jq -e '(.services.valkey.ports // []) | length == 0' >/dev/null
+          trap '"${compose[@]}" down --volumes' EXIT
+          "${compose[@]}" up --detach --wait valkey
+          [[ "$("${compose[@]}" run --rm --no-deps --entrypoint valkey-cli valkey -h valkey ping)" == PONG ]]
       - name: Scan optimized proxy runtime
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:

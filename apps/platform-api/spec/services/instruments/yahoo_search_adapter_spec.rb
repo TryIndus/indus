@@ -48,6 +48,24 @@ RSpec.describe Instruments::YahooSearchAdapter do
     expect(query).to include("q" => " apple & bitcoin ", "quotesCount" => "4", "newsCount" => "0")
   end
 
+  it "returns crypto pairs and share classes in the Indus spelling" do
+    body = { quotes: [ { symbol: "BTC-USD", shortname: "Bitcoin USD", quoteType: "CRYPTOCURRENCY" },
+      { symbol: "BRK-B", shortname: "Berkshire Hathaway", quoteType: "EQUITY" } ] }.to_json
+    transport = FakeSearchTransport.new(body)
+
+    result = described_class.new(transport: transport).search(query: "btc/usd", limit: 5)
+
+    expect(result.pluck(:symbol)).to eq([ "BTC/USD", "BRK.B" ])
+    expect(URI.decode_www_form(transport.request.uri.query).to_h).to include("q" => "BTC-USD")
+  end
+
+  it "lists major coins for the crypto browse query without a provider request" do
+    transport = instance_double(Class)
+    result = described_class.new(transport: transport).search(query: "crypto", limit: 3)
+    expect(result.pluck(:symbol)).to eq([ "BTC/USD", "ETH/USD", "SOL/USD" ])
+    expect(result).to all(include(instrument_type: "crypto"))
+  end
+
   it "normalizes malformed JSON and transport failures" do
     expect { described_class.new(transport: FakeSearchTransport.new("provider payload")).search(query: "apple", limit: 5) }
       .to raise_error(FundamentalsProvider::Error, /JSON::ParserError/)

@@ -78,7 +78,8 @@ until delivery prerequisites are met; the default Cognito sender remains availab
 
 1. Set public GitHub variables `OPTIMIZED_WEB_ORIGIN`,
    `OPTIMIZED_COGNITO_AUTHORITY`, and `OPTIMIZED_COGNITO_CLIENT_ID` from the
-   optimized outputs. Set the instance ID, release-role ARN, and runtime secret
+   optimized outputs. `OPTIMIZED_COGNITO_HOSTED_UI` is optional and shows
+   [Google sign-in](../../docs/runbooks/google-sign-in.md). Set the instance ID, release-role ARN, and runtime secret
    ARNs in the deployment environment. See the
    [release workflow](../../.github/workflows/optimized-application.yml) for names.
 2. Dispatch `optimized-application` with `publish`. It scans and pushes images,
@@ -97,6 +98,22 @@ routes `/api` to Rails, and routes `/stream` to Rust without SSE buffering.
 The web image rebuilds Caddy with a pinned Go toolchain and
 [locked modules](images/web/caddy/go.mod) to patch dependencies in the upstream
 binary. Proxy routing tests and the runtime vulnerability scan run before merge.
+
+## Report queue and workers
+
+Reports run in Sidekiq, which reads its queue from Valkey.
+
+- **Valkey access:** Valkey has no password, so `protected-mode` must stay off
+  in `runtime/valkey.conf`. With it on, Valkey refuses every other container
+  (`DENIED Redis is running in protected mode`) and no report can start. Valkey
+  is reachable only on the internal Compose network. Never publish its port.
+  `optimized-verify` checks access from another container.
+- **Research worker:** it needs Temporal, which this profile does not run, so it
+  is excluded unless `COMPOSE_PROFILES=temporal` is set. The systemd stop
+  command includes that profile, so a restart removes a worker left by an
+  earlier release.
+
+If reports stay queued, check the Sidekiq logs for Valkey connection errors.
 
 ## DNS and www
 

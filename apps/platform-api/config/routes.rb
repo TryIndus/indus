@@ -1,4 +1,7 @@
 Rails.application.routes.draw do
+  # Dots belong to the symbol (BRK.B, SHOP.TO), not to a response format.
+  symbol = { symbol: %r{[^/]+} }
+
   get "/healthz", to: "health#live"
   get "/readyz", to: "health#ready"
 
@@ -11,9 +14,10 @@ Rails.application.routes.draw do
     resources :reports, only: %i[index show create destroy]
     post "reports/:id/cancel", to: "reports#cancel"
     get "market/summary", to: "market#summary"
-    get "market/history/:symbol", to: "market_history#show"
+    get "market/history/:symbol", to: "market_history#show", constraints: symbol
+    get "market/bars/:symbol", to: "market_bars#show", constraints: symbol
     get "instruments/search", to: "instruments#search"
-    get "fundamentals/:symbol", to: "fundamentals#show"
+    get "fundamentals/:symbol", to: "fundamentals#show", constraints: symbol
     post "explanations", to: "explanations#create"
     post "chat", to: "chat#create"
   end
@@ -28,9 +32,10 @@ Rails.application.routes.draw do
       resources :reports, only: %i[index show create destroy]
       post "reports/:id/cancel", to: "reports#cancel"
       get "market/summary", to: "market#summary"
-      get "market/history/:symbol", to: "market_history#show"
+      get "market/history/:symbol", to: "market_history#show", constraints: symbol
+      get "market/bars/:symbol", to: "market_bars#show", constraints: symbol
       get "instruments/search", to: "instruments#search"
-      get "fundamentals/:symbol", to: "fundamentals#show"
+      get "fundamentals/:symbol", to: "fundamentals#show", constraints: symbol
       post "explanations", to: "explanations#create"
       post "chat", to: "chat#create"
     end

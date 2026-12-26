@@ -40,12 +40,31 @@ export interface MetricExplanation {
      */
     explanation: string;
     /**
+     * How the supplied metrics read overall for this value.
+     * @type {MetricExplanationSignalEnum}
+     * @memberof MetricExplanation
+     */
+    signal?: MetricExplanationSignalEnum;
+    /**
      *
      * @type {Array<SourceCitation>}
      * @memberof MetricExplanation
      */
     sources?: Array<SourceCitation>;
 }
+
+
+/**
+ * @export
+ */
+export const MetricExplanationSignalEnum = {
+    Positive: 'positive',
+    Caution: 'caution',
+    Negative: 'negative',
+    Neutral: 'neutral'
+} as const;
+export type MetricExplanationSignalEnum = typeof MetricExplanationSignalEnum[keyof typeof MetricExplanationSignalEnum];
+
 
 /**
  * Check if a given object implements the MetricExplanation interface.
@@ -68,6 +87,7 @@ export function MetricExplanationFromJSONTyped(json: any, ignoreDiscriminator: b
 
         'metric': json['metric'],
         'explanation': json['explanation'],
+        'signal': json['signal'] == null ? undefined : json['signal'],
         'sources': json['sources'] == null ? undefined : ((json['sources'] as Array<any>).map(SourceCitationFromJSON)),
     };
 }
@@ -85,6 +105,7 @@ export function MetricExplanationToJSONTyped(value?: MetricExplanation | null, i
 
         'metric': value['metric'],
         'explanation': value['explanation'],
+        'signal': value['signal'],
         'sources': value['sources'] == null ? undefined : ((value['sources'] as Array<any>).map(SourceCitationToJSON)),
     };
 }

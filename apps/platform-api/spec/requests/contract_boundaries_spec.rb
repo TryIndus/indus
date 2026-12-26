@@ -91,16 +91,45 @@ RSpec.describe "OpenAPI product boundaries", type: :request do
       "metrics" => { "regularMarketPrice" => 200.0 })
   end
 
-  it "returns normalized historical closing prices" do
-    snapshot = MarketHistory::Snapshot.new(symbol: "AAPL", currency: "USD",
-      points: [ { timestamp: "2026-08-05T10:00:00Z", close: 200.0 } ])
-    provider = instance_double(MarketHistory::YahooAdapter, fetch: snapshot)
-    allow(MarketHistory::YahooAdapter).to receive(:new).and_return(provider)
+  describe "price history" do
+    let(:bar) { { timestamp: "2026-08-05T10:00:00Z", open: 198.0, high: 201.0, low: 197.5, close: 200.0, volume: 10 } }
+    let(:provider) do
+      instance_double(MarketHistory::YahooAdapter, fetch: MarketHistory::Snapshot.new(symbol: "AAPL", currency: "USD",
+        timezone: "America/New_York", range: "5d", bars: [ bar ]))
+    end
 
-    get "/v1/market/history/AAPL", headers: auth
+    before { allow(MarketHistory::YahooAdapter).to receive(:new).and_return(provider) }
 
-    expect(JSON.parse(response.body)).to eq("symbol" => "AAPL", "currency" => "USD", "range" => "1y",
-      "points" => [ { "timestamp" => "2026-08-05T10:00:00Z", "close" => 200.0 } ])
+    it "returns price bars for the requested range and pages back from a timestamp" do
+      get "/v1/market/bars/BTC%2FUSD", headers: auth
+      expect(provider).to have_received(:fetch).with(symbol: "BTC/USD", range: "1d", before: nil)
+
+      get "/v1/market/bars/AAPL?range=5d&before=2026-08-06T00:00:00Z", headers: auth
+      expect(provider).to have_received(:fetch)
+        .with(symbol: "AAPL", range: "5d", before: Time.iso8601("2026-08-06T00:00:00Z"))
+      expect(JSON.parse(response.body)).to eq("symbol" => "AAPL", "currency" => "USD",
+        "timezone" => "America/New_York", "range" => "5d", "bars" => [ bar.stringify_keys ])
+    end
+
+    it "rejects an unknown range or page timestamp before provider access" do
+      [ "range=10y", "range[]=1d", "before=yesterday" ].each do |query|
+        get "/v1/market/bars/AAPL?#{query}", headers: auth
+        expect(response).to have_http_status(:bad_request)
+      end
+      expect(provider).not_to have_received(:fetch)
+    end
+
+    it "requires authentication" do
+      get "/v1/market/bars/AAPL"
+      expect(response).to have_http_status(:unauthorized)
+      expect(provider).not_to have_received(:fetch)
+    end
+
+    it "keeps the original daily-close response for existing clients" do
+      get "/v1/market/history/AAPL", headers: auth
+      expect(JSON.parse(response.body)).to eq("symbol" => "AAPL", "currency" => "USD", "range" => "1y",
+        "points" => [ { "timestamp" => "2026-08-05T10:00:00Z", "close" => 200.0 } ])
+    end
   end
 
   it "returns a bounded instrument search page" do
@@ -134,6 +163,73 @@ RSpec.describe "OpenAPI product boundaries", type: :request do
     expect(JSON.parse(response.body).dig("message", "role")).to eq("assistant")
   end
 
+  describe "shared insights" do
+    let(:snapshot) do
+      FundamentalsSnapshot.new(symbol: "AAPL", as_of: Time.current, metrics: { "revenue" => 200.0, "ebitda" => 90.0 }, source_reference: "fixture")
+    end
+    let(:gateway) { instance_double(ModelGateway) }
+    let(:other_claims) { claims.merge("sub" => "second-user", "email" => "second@example.test") }
+
+    before do
+      allow(FundamentalsProvider).to receive(:default).and_return(instance_double(FundamentalsProvider, fetch: snapshot))
+      allow(ModelGateway).to receive(:default).and_return(gateway)
+      allow(gateway).to receive(:execute).and_return(ModelExecution.new(
+        payload: { "explanations" => [ { "metric" => "revenue", "explanation" => "Revenue grew." } ] }, model: "fixture",
+        usage: { input_tokens: 4, output_tokens: 3 }, task: "metric_explanations", prompt_version: "v5"))
+    end
+
+    def explain(**params)
+      post "/v1/explanations", params: { symbol: "AAPL", metrics: [ "revenue" ], **params },
+        headers: auth.merge("Idempotency-Key" => SecureRandom.uuid)
+      expect(response).to have_http_status(:ok)
+      JSON.parse(response.body)
+    end
+
+    it "gives a second user the first user's answer without spending either quota again" do
+      first = explain
+      allow(verifier).to receive(:verify).and_return(other_claims)
+      second = explain
+
+      expect(second.except("usage")).to eq(first.except("usage"))
+      expect(second.fetch("usage")).to eq("input_tokens" => 0, "output_tokens" => 0)
+      expect(gateway).to have_received(:execute).once
+      expect(AiUsageWindow.where(window_type: "hour").pluck(:operation, :request_count))
+        .to contain_exactly([ "explanation", 1 ], [ "explanation_shared", 1 ])
+    end
+
+    it "asks the model again for another symbol, another metric list, or a named time" do
+      explain
+      explain(symbol: "MSFT")
+      explain(metrics: %w[revenue ebitda])
+      2.times { explain(as_of: "2026-08-05T10:00:00Z") }
+      expect(gateway).to have_received(:execute).exactly(5).times
+    end
+
+    it "does not keep an answer written while a requested figure was missing" do
+      2.times { explain(metrics: %w[revenue trailing_pe_ratio]) }
+      expect(gateway).to have_received(:execute).twice
+    end
+
+    it "limits how often one user can repeat a shared answer" do
+      explain
+      stub_const("AiUsageLimiter::LIMITS", AiUsageLimiter::LIMITS.merge("explanation_shared" => { "hour" => 1, "day" => 1 }))
+      explain
+      post "/v1/explanations", params: { symbol: "AAPL", metrics: [ "revenue" ] },
+        headers: auth.merge("Idempotency-Key" => SecureRandom.uuid)
+      expect(response).to have_http_status(:too_many_requests)
+    end
+
+    it "does not keep a failed answer" do
+      allow(gateway).to receive(:execute).and_raise(ModelGateway::Error.new(:unavailable, "down"))
+      2.times do
+        post "/v1/explanations", params: { symbol: "AAPL", metrics: [ "revenue" ] },
+          headers: auth.merge("Idempotency-Key" => SecureRandom.uuid)
+        expect(response).to have_http_status(:bad_gateway)
+      end
+      expect(gateway).to have_received(:execute).twice
+    end
+  end
+
   it "rejects malformed model inputs before quota or provider work" do
     allow(ModelGateway).to receive(:default)
     invalid_requests = [
@@ -153,6 +249,22 @@ RSpec.describe "OpenAPI product boundaries", type: :request do
     end
     expect(AiUsageWindow.count).to eq(0)
     expect(ModelGateway).not_to have_received(:default)
+  end
+
+  it "keeps dots and encoded slashes in instrument path symbols" do
+    provider = instance_double(FundamentalsProvider)
+    allow(FundamentalsProvider).to receive(:default).and_return(provider)
+    allow(provider).to receive(:fetch) do |symbol:|
+      FundamentalsSnapshot.new(symbol: symbol, as_of: Time.current, metrics: {}, source_reference: "fixture")
+    end
+
+    { "BRK.B" => "BRK.B", "SHOP.TO" => "SHOP.TO", "BTC%2FUSD" => "BTC/USD" }.each do |path, symbol|
+      [ "/v1", "/api/v1" ].each do |prefix|
+        get "#{prefix}/fundamentals/#{path}", headers: auth
+        expect(response).to have_http_status(:ok)
+        expect(JSON.parse(response.body)).to include("symbol" => symbol)
+      end
+    end
   end
 
   it "classifies fundamentals validation, absence, and upstream failure" do
