@@ -396,8 +396,8 @@ resource "aws_cognito_user_pool_client" "web" {
   allowed_oauth_flows_user_pool_client = true
   allowed_oauth_flows                  = ["code"]
   allowed_oauth_scopes                 = ["email", "openid", "profile"]
-  callback_urls                        = var.cognito_callback_urls
-  logout_urls                          = var.cognito_logout_urls
+  callback_urls                        = ["https://${var.public_domain_name}/auth/callback"]
+  logout_urls                          = ["https://${var.public_domain_name}/auth"]
   access_token_validity                = 60
   id_token_validity                    = 60
   refresh_token_validity               = 30

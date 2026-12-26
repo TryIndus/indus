@@ -64,8 +64,6 @@ variable "tags" {
   type    = map(string)
   default = {}
 }
-variable "cognito_callback_urls" { type = list(string) }
-variable "cognito_logout_urls" { type = list(string) }
 variable "enable_branded_cognito_email" {
   type    = bool
   default = false

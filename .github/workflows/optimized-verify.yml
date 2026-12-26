@@ -56,6 +56,8 @@ jobs:
           set -euo pipefail
           compose=(docker compose --env-file infra/optimized/runtime/release.env.example -f infra/optimized/runtime/compose.yaml)
           "${compose[@]}" config --format json | jq -e '(.services.valkey.ports // []) | length == 0' >/dev/null
+          # The Temporal worker has no server to connect to here, so it must stay opt-in.
+          [[ "$("${compose[@]}" config --services | sort | paste -sd ' ' -)" == 'market-data migrate platform-api platform-outbox sidekiq valkey web-proxy' ]]
           trap '"${compose[@]}" down --volumes' EXIT
           "${compose[@]}" up --detach --wait valkey
           [[ "$("${compose[@]}" run --rm --no-deps --entrypoint valkey-cli valkey -h valkey ping)" == PONG ]]
