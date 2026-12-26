@@ -163,6 +163,58 @@ RSpec.describe "OpenAPI product boundaries", type: :request do
     expect(JSON.parse(response.body).dig("message", "role")).to eq("assistant")
   end
 
+  describe "shared insights" do
+    let(:snapshot) do
+      FundamentalsSnapshot.new(symbol: "AAPL", as_of: Time.current, metrics: { "revenue" => 200.0 }, source_reference: "fixture")
+    end
+    let(:gateway) { instance_double(ModelGateway) }
+    let(:other_claims) { claims.merge("sub" => "second-user", "email" => "second@example.test") }
+
+    before do
+      allow(FundamentalsProvider).to receive(:default).and_return(instance_double(FundamentalsProvider, fetch: snapshot))
+      allow(ModelGateway).to receive(:default).and_return(gateway)
+      allow(gateway).to receive(:execute).and_return(ModelExecution.new(
+        payload: { "explanations" => [ { "metric" => "revenue", "explanation" => "Revenue grew." } ] }, model: "fixture",
+        usage: { input_tokens: 4, output_tokens: 3 }, task: "metric_explanations", prompt_version: "v5"))
+    end
+
+    def explain(**params)
+      post "/v1/explanations", params: { symbol: "AAPL", metrics: [ "revenue" ], **params },
+        headers: auth.merge("Idempotency-Key" => SecureRandom.uuid)
+      expect(response).to have_http_status(:ok)
+      JSON.parse(response.body)
+    end
+
+    it "gives a second user the first user's answer without spending either quota again" do
+      first = explain
+      allow(verifier).to receive(:verify).and_return(other_claims)
+      second = explain
+
+      expect(second.except("usage")).to eq(first.except("usage"))
+      expect(second.fetch("usage")).to eq("input_tokens" => 0, "output_tokens" => 0)
+      expect(gateway).to have_received(:execute).once
+      expect(AiUsageWindow.where(window_type: "hour").sum(:request_count)).to eq(1)
+    end
+
+    it "asks the model again for another symbol, another metric list, or a named time" do
+      explain
+      explain(symbol: "MSFT")
+      explain(metrics: %w[revenue ebitda])
+      2.times { explain(as_of: "2026-08-05T10:00:00Z") }
+      expect(gateway).to have_received(:execute).exactly(5).times
+    end
+
+    it "does not keep a failed answer" do
+      allow(gateway).to receive(:execute).and_raise(ModelGateway::Error.new(:unavailable, "down"))
+      2.times do
+        post "/v1/explanations", params: { symbol: "AAPL", metrics: [ "revenue" ] },
+          headers: auth.merge("Idempotency-Key" => SecureRandom.uuid)
+        expect(response).to have_http_status(:bad_gateway)
+      end
+      expect(gateway).to have_received(:execute).twice
+    end
+  end
+
   it "rejects malformed model inputs before quota or provider work" do
     allow(ModelGateway).to receive(:default)
     invalid_requests = [
