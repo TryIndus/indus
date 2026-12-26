@@ -212,3 +212,9 @@ jobs:
           done
           aws ssm get-command-invocation --command-id "$command_id" --instance-id "$INSTANCE_ID" --query '[Status,StandardOutputContent,StandardErrorContent]' --output text
           [[ "$status" == Success ]]
+      - name: Check the live site
+        env:
+          WEB_ORIGIN: ${{ vars.OPTIMIZED_WEB_ORIGIN }}
+          COGNITO_CLIENT_ID: ${{ vars.OPTIMIZED_COGNITO_CLIENT_ID }}
+          COGNITO_HOSTED_UI: ${{ vars.OPTIMIZED_COGNITO_HOSTED_UI }}
+        run: node scripts/optimized/smoke-test.mjs

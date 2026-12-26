@@ -47,6 +47,26 @@ available_kib="$(df -Pk "$release_dir" | awk 'NR == 2 { print $4 }')"
 [[ "$available_kib" =~ ^[0-9]+$ && "$available_kib" -ge 5242880 ]] || { echo "need at least 5 GiB free disk" >&2; exit 1; }
 memory_kib="$(awk '/MemTotal:/ { print $2 }' /proc/meminfo)"
 [[ "$memory_kib" =~ ^[0-9]+$ && "$memory_kib" -ge 3670016 ]] || { echo "need at least 3.5 GiB memory" >&2; exit 1; }
+# Live prices refuse every user unless both services expect the same Cognito client.
+check_cognito_client() {
+  local directory="$1" api market
+  api="$(sed -n 's/^COGNITO_CLIENT_ID=//p' "$directory/platform-api.env" | tr -d "\"'\r")"
+  market="$(sed -n 's/^MARKET_JWT_AUDIENCE=//p' "$directory/market-data.env" | tr -d "\"'\r")"
+  [[ -n "$api" && "$api" == "$market" ]] || { echo "MARKET_JWT_AUDIENCE must equal COGNITO_CLIENT_ID in the runtime secrets" >&2; return 1; }
+}
+# Prints nothing unless every service is running, so a crash-looping worker cannot pass as released.
+running_services() {
+  local service id state
+  local states=""
+  for service in valkey platform-api sidekiq platform-outbox market-data web-proxy; do
+    id="$(docker compose --project-directory "$release_dir" --env-file "$release_dir/release.env" ps --all --quiet "$service")"
+    [[ -n "$id" ]] || return 0
+    state="$(docker inspect --format '{{.State.Status}} {{.RestartCount}}' "$id")"
+    [[ "$state" == running\ * ]] || return 0
+    states+="$service $state;"
+  done
+  echo "$states"
+}
 refresh_secrets() {
   for secret in platform-api market-data research-worker; do
     arn_file="$release_dir/${secret}.secret-arn"
@@ -65,6 +85,7 @@ fi
 if [[ "${2:-}" == "--refresh-secrets" ]]; then
   exit 0
 fi
+check_cognito_client "$runtime_dir"
 
 registry="$(grep '^PLATFORM_API_IMAGE=' "$release_file" | cut -d= -f2- | cut -d/ -f1)"
 aws ecr get-login-password --region "$region" | docker login --username AWS --password-stdin "$registry"
@@ -78,15 +99,16 @@ docker compose --project-directory "$release_dir" --env-file "$release_dir/relea
 systemctl enable indus-optimized.service
 systemctl restart indus-optimized.service
 ready=false
-for attempt in {1..60}; do
-  if docker compose --project-directory "$release_dir" --env-file "$release_dir/release.env" ps --status running --services | grep -qx web-proxy; then
+for attempt in {1..15}; do
+  before="$(running_services)"
+  sleep 20
+  if [[ -n "$before" && "$before" == "$(running_services)" ]]; then
     ready=true
     break
   fi
-  sleep 5
 done
 if [[ "$ready" != true ]]; then
-  echo "optimized release did not start the web proxy" >&2
+  echo "optimized release did not keep every service running" >&2
   if [[ -f "$release_dir/previous-release.env" ]]; then
     install -m 0600 "$release_dir/previous-release.env" "$release_dir/release.env"
     systemctl restart indus-optimized.service

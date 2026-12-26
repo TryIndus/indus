@@ -68,7 +68,8 @@ Kafka or ElastiCache IAM settings here. To rotate secrets, update Secrets
 Manager and restart the optimized systemd service; startup refreshes the
 root-owned files under `/run/indus-optimized`.
 
-The Cognito pool has its own users and issuer; MFA is off. Before enabling
+The Cognito pool has its own users and issuer; MFA is off. Its web client accepts
+sign-in only from `public_domain_name`. Before enabling
 `enable_branded_cognito_email`, confirm SES production sending access in the
 region and set `branded_email_zone_id` to the existing `tryindus.ca` zone.
 Terraform creates the SES identity and DKIM records there. Keep the flag off
@@ -87,8 +88,12 @@ until delivery prerequisites are met; the default Cognito sender remains availab
    Review and merge that manifest.
 3. Dispatch `deploy` from `main`. The host fetches its secrets, pulls pinned
    images, runs the Rails migration job, and starts the application.
-4. Verify health. The installer checks that `web-proxy` is running; this alone
-   does not establish application readiness.
+4. Read the result. The installer stops before restarting anything if
+   `MARKET_JWT_AUDIENCE` differs from `COGNITO_CLIENT_ID`, and restores the
+   previous release unless every service keeps running. The workflow then checks
+   the public site with `scripts/optimized/smoke-test.mjs`: the page shell and
+   its assets, API readiness, anonymous access, and Google sign-in. A failure
+   there does not roll the release back.
 
 Check Rails `/readyz`, Rust `/health/ready`, an authenticated `/api/v1/...`
 request, and authenticated SSE for `AAPL` and slash-delimited crypto such as
