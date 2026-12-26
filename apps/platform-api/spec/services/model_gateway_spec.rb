@@ -42,6 +42,14 @@ RSpec.describe ModelGateway do
     expect(execution.payload.dig("explanations", 0, "signal")).to eq("positive")
   end
 
+  it "tells the model to write percentages and to keep source names out of every kind of text" do
+    ModelGateway::TASKS.each_value do |definition|
+      expect(definition.fetch(:instructions)).to include("write them as percentages")
+      expect(definition.fetch(:instructions)).to match(/source/i)
+    end
+    expect(ModelGateway::REPORT_INSTRUCTIONS).to include("Overview", "Valuation", "Risks", "500 to 800 word")
+  end
+
   it "sends no length limits, which Gemini rejects as too complex for a full metric batch" do
     captured = nil
     adapter = instance_double(Models::GeminiAdapter)
