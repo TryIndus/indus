@@ -85,6 +85,7 @@ RSpec.describe Models::GeminiAdapter do
           model = request.path[%r{models/([^:]+):}, 1]
           requested << model
           outcome = outcomes.fetch(model)
+          outcome = outcome.shift if outcome.is_a?(Array)
           raise outcome if outcome.is_a?(Class)
 
           response = Net::HTTPResponse::CODE_TO_OBJ.fetch(outcome).new("1.1", outcome, "response")
@@ -114,6 +115,20 @@ RSpec.describe Models::GeminiAdapter do
       adapter_for(outcomes, [], timeouts).generate(prompt: "hello", purpose: "research_report")
 
       expect(timeouts).to eq([ 12, 20, 27, 27 ])
+    end
+
+    it "tries an overloaded last model once more, except for reports" do
+      { "financial_chat" => %w[main backup backup], "research_report" => %w[main backup] }.each do |purpose, expected|
+        requested = []
+        adapter = adapter_for({ "main" => "503", "backup" => %w[503 200] }, requested)
+        allow(adapter).to receive(:sleep)
+        if purpose == "research_report"
+          expect { adapter.generate(prompt: "hello", purpose: purpose) }.to raise_error(ModelGateway::Error, /HTTP 503/)
+        else
+          expect(adapter.generate(prompt: "hello", purpose: purpose).model).to eq("backup")
+        end
+        expect(requested).to eq(expected)
+      end
     end
 
     it "does not repeat a request the provider rejected" do

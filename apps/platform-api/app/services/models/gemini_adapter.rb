@@ -16,6 +16,8 @@ module Models
     READ_TIMEOUTS = { "research_report" => 27 }.freeze
     # Someone is waiting on these, so move on from a hanging main model sooner.
     INTERACTIVE_FIRST_TIMEOUT = 12
+    # Overloads often clear within a second. Reports are retried by their job instead.
+    OVERLOAD_RETRY_DELAY = 1
 
     def self.from_env
       new(api_key: ENV.fetch("GEMINI_API_KEY"), model: ENV.fetch("GEMINI_MODEL", DEFAULT_MODEL),
@@ -63,6 +65,10 @@ module Models
       @models.each do |model|
         last = model == @models.last
         response = post(model, body, last ? final_timeout : first_timeout)
+        if last && response.code == "503" && !READ_TIMEOUTS.key?(purpose)
+          sleep OVERLOAD_RETRY_DELAY
+          response = post(model, body, final_timeout)
+        end
         return [ model, response ] if last || FALLBACK_STATUSES.exclude?(response.code)
       rescue Net::ReadTimeout
         raise if last

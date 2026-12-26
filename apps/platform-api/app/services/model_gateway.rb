@@ -24,7 +24,9 @@ class ModelGateway
     "of reading it alone. #{FIGURE_STYLE} Never invent industry averages, peers, trends, causes, or forecasts. Set signal to positive, caution, or negative only when the supplied metrics support it; otherwise use " \
     "neutral.".freeze
   CHAT_INSTRUCTIONS = "Answer the question directly in plain text without Markdown, in short paragraphs separated by a blank " \
-    "line. Explain what the figures mean instead of listing them, and say when the evidence cannot answer. #{FIGURE_STYLE}".freeze
+    "line. Interpret the supplied figures to answer as far as they allow, including what a multiple or margin implies the " \
+    "company must keep delivering, instead of listing them or declining. Limit caveats to one closing sentence. Never invent " \
+    "peers, industry averages, news, or forecasts. #{FIGURE_STYLE}".freeze
   REPORT_INSTRUCTIONS = "Write the content as a 500 to 800 word research report in plain text without Markdown. Use these " \
     "headings, each on its own line with a blank line before it: Overview, Valuation, Profitability, Growth and cash flow, " \
     "Balance sheet, Risks, What to check next. Leave out a section the evidence cannot support, and say what is missing. " \
