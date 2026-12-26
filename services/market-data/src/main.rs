@@ -42,7 +42,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         EventTransport::Kafka => Arc::new(KafkaPublisher::new(
             config.kafka.as_ref().expect("Kafka configuration"),
         )?),
-        EventTransport::Postgres => Arc::new(PostgresPublisher::new(store.clone())),
+        EventTransport::Postgres => {
+            Arc::new(PostgresPublisher::new(store.clone(), metrics.clone()))
+        }
     };
     health.set_kafka_ready(config.event_transport == EventTransport::Kafka);
     let authenticator = Arc::new(JwtAuthenticator::new(&config.auth).await?);
@@ -69,6 +71,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (event_tx, mut event_rx) = mpsc::channel(config.stream.buffer_capacity.max(1));
+    metrics
+        .ingest_queue_capacity
+        .set(event_rx.max_capacity() as i64);
     let mut tasks = JoinSet::new();
 
     tasks.spawn(provider::run(
@@ -104,7 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 EventTransport::Postgres => {
                     match run_journal_fanout(
                         consumer_store.clone(), consumer_hub.clone(), consumer_health.clone(),
-                        replay_capacity, consumer_shutdown.clone(),
+                        consumer_metrics.clone(), replay_capacity, consumer_shutdown.clone(),
                     ).await {
                         Ok(()) if *consumer_shutdown.borrow() => return Ok(()),
                         Ok(()) => warn!("PostgreSQL journal fanout exited; restarting"),
@@ -147,11 +152,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     _ => break,
                 }
             }
+            pipeline_metrics.ingest_queue_depth.set(event_rx.len() as i64);
+            pipeline_metrics.publish_batch_size.observe(batch.len() as f64);
             pipeline_metrics.ingested.inc_by(batch.len() as u64);
             loop {
-                match pipeline_publisher.publish(&batch).await {
+                let timer = pipeline_metrics.publish_duration_seconds.start_timer();
+                let outcome = pipeline_publisher.publish(&batch).await;
+                timer.observe_duration();
+                match outcome {
                     Ok(()) => break,
                     Err(error) => {
+                        pipeline_metrics.publish_retries.inc();
                         error!(%error, count = batch.len(), "publish failed; batch retained for retry");
                         tokio::select! {
                             _ = time::sleep(Duration::from_secs(1)) => {},

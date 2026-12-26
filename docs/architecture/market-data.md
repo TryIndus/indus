@@ -14,7 +14,7 @@ The producer uses Kafka idempotence, `acks=all`, delivery confirmations, and a t
 
 This is intentionally at-least-once across Kafka and PostgreSQL. A crash after the database commit but before the offset commit replays the record; `market_data.consumed_events` converts it to a recorded duplicate. Out-of-order records remain valid because bars and quotes are keyed by event time, not arrival order. Unsupported topics, schema versions, and malformed protobuf payloads are persisted in `market_data.rejected_events` with topic, partition, offset, reason, and raw bytes before their offsets advance. There is no path that acknowledges and silently discards a Kafka record.
 
-Kafka on MSK is the production transport (`EVENT_TRANSPORT=kafka`). The optional `EVENT_TRANSPORT=postgres` mode commits the same normalized stock and crypto events directly to `consumed_events`, a bar or quote, and `direct_event_journal` in one PostgreSQL transaction. Direct rows have no Kafka partition or offset. A transaction advisory lock serializes journal commits so polling pods cannot skip an earlier uncommitted sequence. Every pod polls the bounded journal and fans committed events into its local SSE hub; the journal also seeds the replay buffer after restart. Duplicate event IDs do not create a second row or SSE event. Provider backpressure remains bounded and database failure retains the current batch for retry.
+The checked-in optimized runtime and production GitOps configuration select `EVENT_TRANSPORT=postgres`; live configuration is verified separately through the deployment runbook. Kafka on MSK remains a supported alternative (`EVENT_TRANSPORT=kafka`). PostgreSQL transport commits the same normalized stock and crypto events directly to `consumed_events`, a bar or quote, and `direct_event_journal` in one PostgreSQL transaction. Direct rows have no Kafka partition or offset. A transaction advisory lock serializes journal commits so polling pods cannot skip an earlier uncommitted sequence. Every pod polls the bounded journal and fans committed events into its local SSE hub; the journal also seeds the replay buffer after restart. Duplicate event IDs do not create a second row or SSE event. Provider backpressure remains bounded and database failure retains the current batch for retry.
 
 ## Storage and retention
 
@@ -33,3 +33,26 @@ Concurrent streams are limited per subject and globally. Leases are released whe
 The librdkafka context supports MSK Serverless IAM through SASL/OAUTHBEARER. Tokens come from the AWS default credential chain, including EKS workload identity, and refresh without a long-lived Kafka username or password. Runtime configuration supplies `KAFKA_SECURITY_PROTOCOL=SASL_SSL`, `KAFKA_SASL_MECHANISM=OAUTHBEARER`, `AWS_REGION`, broker addresses, and least-privilege `kafka-cluster` permissions.
 
 Structured JSON logs carry event, topic, partition, offset, and correlation metadata without tokens or provider payloads. Prometheus counters cover ingestion, publication, persistence, duplicates, rejections, stream gaps, reconnects, and active streams. Liveness changes during shutdown; readiness reflects required dependency connections. Feed age remains a per-stream signal because an open market connection can legitimately be quiet outside active windows.
+
+### Pipeline capacity telemetry
+
+`/metrics` exposes transport acknowledgements through `market_published_events_total`.
+Direct PostgreSQL and Kafka consumer outcomes both increment persisted, duplicate and
+rejected counters only after the corresponding persistence call succeeds. Direct
+validation errors remain errors, rather than rejected outcomes; instrumentation does
+not change retry or rejection policy.
+
+The ingestion queue capacity is fixed at startup; depth is sampled after each batch
+is taken, not continuously. `market_publish_batch_size` records each batch once.
+`market_publish_duration_seconds` measures every publish attempt, including failures;
+`market_publish_retries_total` counts failed attempts retained for retry.
+`market_upstream_frames_total` counts text frames before parsing, including control
+and malformed frames. No event, symbol or subject identifiers are metric labels.
+
+Direct journal fanout exposes processed rows and the last processed sequence through
+`market_journal_fanout_rows_total` and `market_journal_cursor`. Subtract the latter
+from the database journal maximum to measure lag; sequence gaps are possible.
+`market_consume_persist_duration_seconds` measures each Kafka persistence attempt,
+including failures, separately from offset commit time. Histograms use seconds
+except batch size, which counts events. These metrics do not establish capacity
+without a measured source ledger and post-drain reconciliation.

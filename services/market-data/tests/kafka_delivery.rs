@@ -67,10 +67,11 @@ async fn transactional_publish_is_consumed_before_offsets_advance() {
         .map(|event| Uuid::parse_str(&event.envelope().unwrap().event_id).unwrap())
         .collect::<Vec<_>>();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let metrics = Metrics::new().unwrap();
     let consumer = tokio::spawn(run_consumer(
         config.clone(),
         store.clone(),
-        Metrics::new().unwrap(),
+        metrics.clone(),
         Arc::new(ServiceHealth::default()),
         shutdown_rx,
     ));
@@ -99,6 +100,15 @@ async fn transactional_publish_is_consumed_before_offsets_advance() {
     .await
     .expect("Kafka records were not persisted before the deadline");
 
+    time::timeout(Duration::from_secs(10), async {
+        while metrics.duplicates.get() < events.len() as u64 {
+            time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("duplicate outcomes were not counted");
+    assert!(metrics.persisted.get() >= events.len() as u64);
+    assert!(metrics.consume_persist_duration_seconds.get_sample_count() >= 2 * events.len() as u64);
     shutdown_tx.send(true).unwrap();
     consumer.await.unwrap().unwrap();
 }
