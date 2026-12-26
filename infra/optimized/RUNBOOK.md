@@ -15,8 +15,7 @@ and data recovery.
   authorized operator identity can be reused.
 - Valkey persists to EBS, but abrupt host loss can lose recent queue work.
 - Monitor memory, CPU credits, disk, database connections, latency, ingestion,
-  and Sidekiq backlog. Retain 4 GiB host memory until the
-  [memory check](#reduce-host-memory) supports less.
+  and Sidekiq backlog. Retain 4 GiB host memory until a load test supports less.
 
 ## Provision
 
@@ -115,23 +114,6 @@ Reports run in Sidekiq, which reads its queue from Valkey.
   earlier release.
 
 If reports stay queued, check the Sidekiq logs for Valkey connection errors.
-
-## Reduce host memory
-
-Moving from `t3a.medium` (4 GiB) to `t3a.small` (2 GiB) would lower the EC2 cost,
-but 2 GiB is unproven. The resize stops the host and causes downtime.
-
-1. After a release with working reports, record host and container memory for
-   24 hours, including at least one report run.
-2. Keep 4 GiB if peak used memory exceeds 1.5 GiB, any process is OOM killed, or
-   Sidekiq does not drain its queue.
-3. Otherwise, change `instance_type` and its Terraform test, and lower the memory
-   preflight in `scripts/optimized/install-release.sh` to 1.75 GiB. Check the
-   private variables for an `instance_type` override.
-4. Review a plan that shows only an in-place instance type change, apply it, and
-   verify application and report health.
-
-To undo it, restore `t3a.medium` and apply a reviewed plan.
 
 ## DNS and www
 
