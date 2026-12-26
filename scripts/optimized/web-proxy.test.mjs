@@ -56,6 +56,8 @@ test('optimized proxy hostname routing over HTTP and verified HTTPS', { timeout:
   writeFileSync(join(directory, 'Caddyfile'), `{\n  local_certs\n  admin off\n}\n\n${config}`);
   mkdirSync(join(directory, 'site'));
   writeFileSync(join(directory, 'site/index.html'), 'Indus proxy test shell');
+  mkdirSync(join(directory, 'site/assets'));
+  writeFileSync(join(directory, 'site/assets/index-current.js'), 'export {}');
   container = docker('run', '--detach', '--rm',
     '--publish', '127.0.0.1::80', '--publish', '127.0.0.1::443',
     '--env', 'INDUS_HOSTNAME=indus.test',
@@ -120,6 +122,20 @@ test('optimized proxy hostname routing over HTTP and verified HTTPS', { timeout:
       assert.equal(response.body, 'Indus proxy test shell');
       assert.equal(response.headers['strict-transport-security'], 'max-age=31536000; includeSubDomains');
     }
+  });
+
+  await t.test('a release cannot leave a browser on a page shell whose assets are gone', async () => {
+    for (const path of ['/', '/dashboard']) {
+      const shell = await request({ port: httpsPort, host: 'indus.test', path, ca });
+      assert.equal(shell.headers['cache-control'], 'no-cache');
+    }
+    const asset = await request({ port: httpsPort, host: 'indus.test', path: '/assets/index-current.js', ca });
+    assert.equal(asset.status, 200);
+    assert.equal(asset.headers['cache-control'], 'public, max-age=31536000, immutable');
+    const missing = await request({ port: httpsPort, host: 'indus.test', path: '/assets/index-previous.js', ca });
+    assert.equal(missing.status, 404);
+    assert.equal(missing.headers['cache-control'], undefined);
+    assert.doesNotMatch(missing.body, /test shell/);
   });
 
   await t.test('an unconfigured TLS hostname is rejected', async () => {
