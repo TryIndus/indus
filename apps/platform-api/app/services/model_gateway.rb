@@ -16,23 +16,25 @@ class ModelGateway
     }
   }.freeze
   SIGNALS = %w[positive caution negative neutral].freeze
+  FIGURE_STYLE = "Margins, growth, and returns are fractions; always write them as percentages (0.276 is 27.6%). Multiples such as " \
+    "P/E, current ratio, and debt to equity stay as numbers. Write large amounts compactly ($5.02T, $80.1B) with at most " \
+    "two decimals, never print raw field names, and never put sources or timestamps in the text.".freeze
   METRIC_INSTRUCTIONS = "Return exactly one explanation for every requested metric. For each, write one or two compact plain-language sentences under 420 " \
     "characters. Say what the supplied value shows, connect it to another supplied metric, and note the main limitation " \
-    "of reading it alone. Margins are fractions (0.25 means 25%); current_ratio and debt_to_equity are multiples. Write " \
-    "large amounts compactly and never print raw field names. Never invent industry averages, peers, trends, causes, or " \
-    "forecasts. Set signal to positive, caution, or negative only when the supplied metrics support it; otherwise use " \
+    "of reading it alone. #{FIGURE_STYLE} Never invent industry averages, peers, trends, causes, or forecasts. Set signal to positive, caution, or negative only when the supplied metrics support it; otherwise use " \
     "neutral.".freeze
+  CHAT_INSTRUCTIONS = "Answer the question directly in plain text without Markdown, in short paragraphs separated by a blank " \
+    "line. Explain what the figures mean instead of listing them, and say when the evidence cannot answer. #{FIGURE_STYLE}".freeze
   REPORT_INSTRUCTIONS = "Write the content as a 500 to 800 word research report in plain text without Markdown. Use these " \
     "headings, each on its own line with a blank line before it: Overview, Valuation, Profitability, Growth and cash flow, " \
     "Balance sheet, Risks, What to check next. Leave out a section the evidence cannot support, and say what is missing. " \
-    "Margins, growth, and returns are fractions; write them as percentages (0.25 means 25%). Write large amounts compactly " \
-    "and never print raw field names. Explain what the figures mean together instead of listing them, and draw risks from " \
+    "#{FIGURE_STYLE} Explain what the figures mean together instead of listing them, and draw risks from " \
     "the figures themselves. Never invent peers, industry averages, news, or forecasts. The summary is two or three sentences with the main conclusion. List " \
     "the key factual claims, at most 12, in claims.".freeze
   TASKS = {
-    "metric_explanations" => { prompt_version: "v4", evidence: %w[fundamentals], instructions: METRIC_INSTRUCTIONS },
-    "financial_chat" => { prompt_version: "v2", evidence: %w[fundamentals portfolio] },
-    "research_report" => { prompt_version: "v2", evidence: %w[fundamentals portfolio], instructions: REPORT_INSTRUCTIONS }
+    "metric_explanations" => { prompt_version: "v5", evidence: %w[fundamentals], instructions: METRIC_INSTRUCTIONS },
+    "financial_chat" => { prompt_version: "v3", evidence: %w[fundamentals portfolio], instructions: CHAT_INSTRUCTIONS },
+    "research_report" => { prompt_version: "v3", evidence: %w[fundamentals portfolio], instructions: REPORT_INSTRUCTIONS }
   }.freeze
 
   def self.default

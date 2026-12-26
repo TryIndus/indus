@@ -75,10 +75,11 @@ RSpec.describe Models::GeminiAdapter do
   end
 
   describe "falling back to a second model" do
-    def adapter_for(outcomes, requested)
+    def adapter_for(outcomes, requested, timeouts = [])
       success = fixture
       transport = Object.new
-      transport.define_singleton_method(:start) do |*, **, &block|
+      transport.define_singleton_method(:start) do |*, **options, &block|
+        timeouts << options.fetch(:read_timeout)
         http = Object.new
         http.define_singleton_method(:request) do |request|
           model = request.path[%r{models/([^:]+):}, 1]
@@ -104,6 +105,15 @@ RSpec.describe Models::GeminiAdapter do
         expect(result.model).to eq("backup")
         expect(requested).to eq(%w[main backup])
       end
+    end
+
+    it "gives up on the first model sooner when someone is waiting for the answer" do
+      timeouts = []
+      outcomes = { "main" => Net::ReadTimeout, "backup" => "200" }
+      adapter_for(outcomes, [], timeouts).generate(prompt: "hello", purpose: "financial_chat")
+      adapter_for(outcomes, [], timeouts).generate(prompt: "hello", purpose: "research_report")
+
+      expect(timeouts).to eq([ 12, 20, 27, 27 ])
     end
 
     it "does not repeat a request the provider rejected" do

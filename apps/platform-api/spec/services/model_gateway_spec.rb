@@ -32,13 +32,13 @@ RSpec.describe ModelGateway do
       input: { symbol: "AAPL", metrics: [ "revenue" ] }, evidence: evidence)
 
     prompt = JSON.parse(captured.fetch(:prompt))
-    expect(prompt).to include("task" => "metric_explanations", "prompt_version" => "v4", "instructions" => include("Never invent"),
+    expect(prompt).to include("task" => "metric_explanations", "prompt_version" => "v5", "instructions" => include("Never invent"),
       "allowed_evidence" => [ "fundamentals" ], "evidence" => include("filing"))
     expect(captured.fetch(:response_schema)).to include(type: "object", required: [ "explanations" ])
     source_schema = captured.dig(:response_schema, :properties, :explanations, :items, :properties, :sources, :items)
     expect(source_schema.dig(:properties, :label, :enum)).to eq([ "Quarterly filing" ])
     expect(execution.to_h).to include(model: "test-model", usage: { input_tokens: 12, output_tokens: 8 },
-      prompt_version: "v4")
+      prompt_version: "v5")
     expect(execution.payload.dig("explanations", 0, "signal")).to eq("positive")
   end
 
@@ -103,7 +103,7 @@ RSpec.describe ModelGateway do
     allow(adapter).to receive(:generate).and_return(explanation, chat)
 
     expect(gateway.execute(task: "metric_explanations", input: { symbol: "AAPL", metrics: [ "revenue" ] },
-      evidence: evidence).prompt_version).to eq("v4")
+      evidence: evidence).prompt_version).to eq("v5")
     expect(gateway.execute(task: "financial_chat", input: { messages: [ { role: "user", content: "Revenue?" } ] },
       evidence: evidence).payload).to include("message" => include("role" => "assistant"))
   end
@@ -143,7 +143,7 @@ RSpec.describe ModelGateway do
     ] }
     execution = gateway.execute(task: "research_report", input: input)
     expect(execution.payload).to eq(payload)
-    expect(execution.prompt_version).to eq("v2")
+    expect(execution.prompt_version).to eq("v3")
   end
 
   it "gives the provider the report schema it is validated against" do
