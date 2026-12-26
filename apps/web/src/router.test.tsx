@@ -633,11 +633,13 @@ describe('application routing', () => {
   it('opens a completed report and explains a failed one', async () => {
     const id = '00000000-0000-4000-8000-000000000009'
     const report = { id, symbol: 'AAPL', title: 'Apple research', status: 'completed', created_at: now, updated_at: now }
-    const detail = { ...report, summary: 'Margins held.', content: 'Full analysis.', sources: [{ label: 'yahoo:spark:AAPL', as_of: now }] }
+    const detail = { ...report, summary: 'Margins held.', content: 'Overview\n\nFull analysis.', sources: [{ label: 'yahoo:spark:AAPL', as_of: now }] }
     await renderPath('/reports', true, path => path.startsWith('/v1/reports?') ? { next_cursor: null, items: [report] } : detail)
     fireEvent.click(await screen.findByRole('link', { name: /Apple research/ }))
     expect(await screen.findByText('Full analysis.')).toBeVisible()
     expect(screen.getByText('Margins held.')).toBeVisible()
+    expect(screen.getByRole('heading', { name: 'Overview' })).toBeVisible()
+    expect(screen.queryByText(/yahoo:spark/)).not.toBeInTheDocument()
     cleanupView()
     await renderPath(`/reports/${id}`, true, () => ({ ...report, status: 'failed', failure_code: 'internal_detail' }))
     expect(await screen.findByText('This report could not be generated')).toBeVisible()

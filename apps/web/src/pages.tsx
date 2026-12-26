@@ -50,14 +50,21 @@ export function ReportsPage() {
   return <><PageHeader eyebrow="Long-form research" title="Reports">Generate and revisit evidence-backed company research.</PageHeader><form onSubmit={event => { event.preventDefault(); if (symbol.trim()) create.mutate(symbol.trim()) }} className="card mb-4 flex gap-3"><label className="sr-only" htmlFor="report-symbol">Company symbol</label><input id="report-symbol" value={symbol} onChange={event => setSymbol(event.target.value)} placeholder="Company symbol" maxLength={20} className="w-full bg-transparent px-2 py-2" /><button disabled={create.isPending} className="rounded-lg bg-primary px-4 font-semibold text-primary-foreground">Generate</button></form>{create.isError && <p role="alert" className="mb-4 text-rose-300">The report request could not be queued.</p>}{cancel.isError && <p role="alert" className="mb-4 text-rose-300">The report cancellation could not be requested.</p>}{reports.isPending ? <LoadingState /> : reports.isError ? <ErrorState retry={() => reports.refetch()} /> : reports.data.items.length === 0 ? <EmptyState title="No reports yet" detail="Generate a report to begin your research archive." /> : <div className="grid gap-3">{reports.data.items.map(item => <article className="card flex items-center justify-between gap-4" key={item.id}><Link to="/reports/$reportId" params={{ reportId: item.id }}><b>{item.title}</b><span className="muted ml-3 text-sm">{item.symbol}</span></Link><span className="flex items-center gap-3"><span className="rounded-full bg-muted px-3 py-1 text-xs capitalize">{item.status}</span>{(item.status === 'queued' || item.status === 'generating') && <button type="button" disabled={cancel.isPending && cancel.variables === item.id} onClick={() => cancel.mutate(item.id)} className="text-sm text-rose-300 disabled:opacity-60">{cancel.isPending && cancel.variables === item.id ? 'Cancelling…' : 'Cancel'}</button>}</span></article>)}</div>}</>
 }
 
+// Reports are plain text with each section heading on its own line.
+function ReportBody({ content }: { content: string }) {
+  return content.split('\n').map(line => line.trim()).filter(Boolean).map((line, index) => line.length <= 60 && !/[.:;,!?]$/.test(line)
+    ? <h2 key={index} className="pt-3 text-lg font-semibold">{line}</h2>
+    : <p key={index} className="text-sm leading-7">{line}</p>)
+}
+
 export function ReportPage() {
   const { api } = useAppContext(); const { reportId } = useParams({ from: '/_protected/reports/$reportId' })
   const report = useQuery({ queryKey: ['report', reportId], queryFn: ({ signal }) => api.get(`/v1/reports/${encodeURIComponent(reportId)}`, reportDetailSchema, signal), retry: retryTransient, refetchInterval: query => query.state.data?.status === 'queued' || query.state.data?.status === 'generating' ? 2_000 : false })
   if (report.isPending) return <LoadingState label="Loading report" />
   if (isMissing(report.error)) return <EmptyState title="Report not found" detail="It may have been deleted."><Link to="/reports" className="ui-button mt-4 rounded-full">All reports</Link></EmptyState>
   if (report.isError) return <ErrorState retry={() => report.refetch()} />
-  const { title, symbol, status, summary, content, sources, created_at } = report.data
-  return <><PageHeader eyebrow="Research report" title={title}>{symbol} · {new Date(created_at).toLocaleDateString()}</PageHeader>{status === 'completed' ? <article className="card space-y-4">{summary && <p className="whitespace-pre-wrap font-semibold leading-7">{summary}</p>}<p className="whitespace-pre-wrap text-sm leading-7">{content}</p>{sources && sources.length > 0 && <p className="muted text-xs">Sources: {sources.map(source => source.label).join(', ')}</p>}</article> : <EmptyState title={reportStatusCopy[status].title} detail={reportStatusCopy[status].detail} />}<Link to="/reports" className="mt-4 inline-block text-sm text-primary">All reports</Link></>
+  const { title, symbol, status, summary, content, created_at } = report.data
+  return <><PageHeader eyebrow="Research report" title={title}>{symbol} · {new Date(created_at).toLocaleDateString()}</PageHeader>{status === 'completed' ? <article className="card space-y-4">{summary && <p className="whitespace-pre-wrap font-semibold leading-7">{summary}</p>}<ReportBody content={content ?? ''} /></article> : <EmptyState title={reportStatusCopy[status].title} detail={reportStatusCopy[status].detail} />}<Link to="/reports" className="mt-4 inline-block text-sm text-primary">All reports</Link></>
 }
 
 export function SettingsPage() {
