@@ -165,7 +165,7 @@ RSpec.describe "OpenAPI product boundaries", type: :request do
 
   describe "shared insights" do
     let(:snapshot) do
-      FundamentalsSnapshot.new(symbol: "AAPL", as_of: Time.current, metrics: { "revenue" => 200.0 }, source_reference: "fixture")
+      FundamentalsSnapshot.new(symbol: "AAPL", as_of: Time.current, metrics: { "revenue" => 200.0, "ebitda" => 90.0 }, source_reference: "fixture")
     end
     let(:gateway) { instance_double(ModelGateway) }
     let(:other_claims) { claims.merge("sub" => "second-user", "email" => "second@example.test") }
@@ -193,7 +193,8 @@ RSpec.describe "OpenAPI product boundaries", type: :request do
       expect(second.except("usage")).to eq(first.except("usage"))
       expect(second.fetch("usage")).to eq("input_tokens" => 0, "output_tokens" => 0)
       expect(gateway).to have_received(:execute).once
-      expect(AiUsageWindow.where(window_type: "hour").sum(:request_count)).to eq(1)
+      expect(AiUsageWindow.where(window_type: "hour").pluck(:operation, :request_count))
+        .to contain_exactly([ "explanation", 1 ], [ "explanation_shared", 1 ])
     end
 
     it "asks the model again for another symbol, another metric list, or a named time" do
@@ -202,6 +203,20 @@ RSpec.describe "OpenAPI product boundaries", type: :request do
       explain(metrics: %w[revenue ebitda])
       2.times { explain(as_of: "2026-08-05T10:00:00Z") }
       expect(gateway).to have_received(:execute).exactly(5).times
+    end
+
+    it "does not keep an answer written while a requested figure was missing" do
+      2.times { explain(metrics: %w[revenue trailing_pe_ratio]) }
+      expect(gateway).to have_received(:execute).twice
+    end
+
+    it "limits how often one user can repeat a shared answer" do
+      explain
+      stub_const("AiUsageLimiter::LIMITS", AiUsageLimiter::LIMITS.merge("explanation_shared" => { "hour" => 1, "day" => 1 }))
+      explain
+      post "/v1/explanations", params: { symbol: "AAPL", metrics: [ "revenue" ] },
+        headers: auth.merge("Idempotency-Key" => SecureRandom.uuid)
+      expect(response).to have_http_status(:too_many_requests)
     end
 
     it "does not keep a failed answer" do

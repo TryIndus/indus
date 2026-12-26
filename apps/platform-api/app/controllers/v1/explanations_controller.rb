@@ -11,16 +11,22 @@ module V1
       # A caller that names its own time is asking about that time, so it does not share answers.
       cache = InsightCache.default if attributes[:as_of].blank?
       cached = cache&.read(symbol: symbol, metrics: metrics)
-      # A shared answer costs no model request, so it does not count against the caller's quota.
-      return render json: cached.merge(symbol: symbol, usage: { input_tokens: 0, output_tokens: 0 }) if cached
+      if cached
+        # A shared answer costs no model request, so it has its own, larger limit.
+        AiUsageLimiter.new(user: Current.user, operation: "explanation_shared").consume!
+        return render json: cached.merge(symbol: symbol, usage: { input_tokens: 0, output_tokens: 0 })
+      end
 
       as_of = attributes[:as_of].present? ? Time.iso8601(attributes[:as_of]) : Time.current
       AiUsageLimiter.new(user: Current.user, operation: "explanation").consume!
-      evidence = ModelEvidence.for_fundamentals(FundamentalsProvider.default.fetch(symbol: symbol))
+      snapshot = FundamentalsProvider.default.fetch(symbol: symbol)
       execution = ModelGateway.default.execute(task: "metric_explanations",
-        input: { symbol: symbol, metrics: metrics, as_of: as_of.iso8601 }, evidence: evidence)
+        input: { symbol: symbol, metrics: metrics, as_of: as_of.iso8601 },
+        evidence: ModelEvidence.for_fundamentals(snapshot))
       answer = { as_of: as_of.iso8601, explanations: execution.payload.fetch("explanations") }
-      cache&.write(symbol: symbol, metrics: metrics, value: answer)
+      # During a provider outage some figures are missing. Do not keep an answer written without them.
+      complete = metrics.none? { |metric| snapshot.metrics[metric].nil? }
+      cache.write(symbol: symbol, metrics: metrics, value: answer) if cache && complete
       render json: { symbol: symbol, **answer, usage: execution.usage }
     rescue ArgumentError => error
       raise ActionController::BadRequest, error.message
