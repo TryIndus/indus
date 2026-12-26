@@ -33,7 +33,15 @@ enum Audience {
 
 impl Claims {
     /// Cognito access tokens carry no `aud`; they name the app client in `client_id`.
+    /// Cognito ID tokens do carry `aud`, but they are not meant for APIs.
     fn is_for(&self, audience: &str) -> bool {
+        if self
+            .token_use
+            .as_deref()
+            .is_some_and(|value| value != "access")
+        {
+            return false;
+        }
         match &self.aud {
             Some(Audience::One(value)) => value == audience,
             Some(Audience::Many(values)) => values.iter().any(|value| value == audience),
@@ -359,5 +367,24 @@ mod tests {
                 "token_use {token_use:?}, client_id {client_id:?}"
             );
         }
+
+        let id_token = encode(
+            &Header::new(Algorithm::HS256),
+            &serde_json::json!({
+                "sub": "user-1",
+                "iss": "https://identity.example",
+                "aud": "indus-web",
+                "exp": (Utc::now() + Duration::minutes(5)).timestamp(),
+                "token_use": "id",
+            }),
+            &EncodingKey::from_secret(secret),
+        )
+        .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {id_token}")).unwrap(),
+        );
+        assert!(authenticator.authenticate(&headers).await.is_err());
     }
 }
