@@ -1,5 +1,7 @@
 module V1
   class InstrumentsController < ApplicationController
+    include ProviderReadLimit
+
     def search
       query = params.require(:q).to_s.strip
       raise ActionController::BadRequest, "q must be between 1 and 100 characters" unless query.length.between?(1, 100)

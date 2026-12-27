@@ -1,6 +1,8 @@
 module V1
   # Daily closes for clients released before /v1/market/bars.
   class MarketHistoryController < ApplicationController
+    include ProviderReadLimit
+
     MAX_POINTS = 400
 
     def show

@@ -1,5 +1,7 @@
 module V1
   class MarketBarsController < ApplicationController
+    include ProviderReadLimit
+
     def show
       snapshot = MarketHistory::YahooAdapter.new.fetch(symbol: params[:symbol], range: range, before: before)
       render json: { symbol: snapshot.symbol, currency: snapshot.currency, timezone: snapshot.timezone,
