@@ -20,7 +20,6 @@ export default defineConfig({
 				"lib/ai/geminiClient.ts",
 				"lib/ai/report.ts",
 				"lib/chat/messages.ts",
-				"lib/env-legacy.ts",
 				"lib/realtime/alpaca-stream.ts",
 				"lib/reliability/async.ts",
 				"lib/reliability/cache.ts",
