@@ -7,8 +7,10 @@ module V1
 
     def create
       attributes = contract_params(:symbol, :instrument_type, required: %i[symbol instrument_type])
-      favorite = Current.user.favorites.create!(attributes)
+      favorite = Current.user.favorites.new(attributes)
       authorize favorite
+      KnownSymbol.verify!(favorite)
+      favorite.save!
       response.set_header("Location", "/v1/favorites/#{favorite.id}")
       render json: favorite_json(favorite), status: :created
     end

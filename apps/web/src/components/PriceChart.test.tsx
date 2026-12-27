@@ -22,7 +22,7 @@ vi.mock('lightweight-charts', () => ({
   }),
 }))
 
-const page = (...bars: [string, number][]) => ({ symbol: 'AAPL', currency: 'USD', timezone: 'UTC', range: '1d', bars: bars.map(([timestamp, close]) => ({ timestamp, open: close - 1, high: close + 1, low: close - 2, close, volume: 1500 })) })
+const page = (...bars: [string, number][]) => ({ symbol: 'AAPL', currency: 'USD', timezone: 'Europe/London', range: '1d', bars: bars.map(([timestamp, close]) => ({ timestamp, open: close - 1, high: close + 1, low: close - 2, close, volume: 1500 })) })
 const latest = page(['2026-12-23T14:30:00Z', 100], ['2026-12-23T14:31:00Z', 110])
 
 function show(resolve: (path: string) => unknown) {
@@ -49,6 +49,15 @@ describe('PriceChart', () => {
     view.tick({ symbol: 'BTC/USD', price: 120, timestamp: '2026-12-23T14:31:30Z' })
     expect((await screen.findAllByText('$120.00')).length).toBe(2)
     expect(chart.prices.update).toHaveBeenCalledWith(expect.objectContaining({ high: 120, close: 120 }))
+  })
+
+  it('reads out crypto times in the same zone as the live price', async () => {
+    const options = Intl.DateTimeFormat().resolvedOptions()
+    const zone = vi.spyOn(Intl.DateTimeFormat.prototype, 'resolvedOptions').mockReturnValue({ ...options, timeZone: 'America/Toronto' })
+    try {
+      show(() => ({ ...latest, timezone: 'UTC' }))
+      expect(await screen.findByText('Dec 23, 2026, 9:31 AM EST')).toBeVisible()
+    } finally { zone.mockRestore() }
   })
 
   it('loads older bars only after the person pans, keeps their place, and stops at the start of history', async () => {

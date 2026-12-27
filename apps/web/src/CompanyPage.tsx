@@ -11,7 +11,7 @@ import { useCompanyChat } from './hooks/use-company-chat'
 import { useLivePrice } from './hooks/use-live-price'
 import { chatResponseSchema, fundamentalsSchema, isMissing, retryTransient } from './lib/api'
 import { pricePrecision } from './lib/chart'
-import { currencyCode, money } from './lib/format'
+import { clockTime, currencyCode, money } from './lib/format'
 import { buildResearchBrief, numericMetric, type Metrics } from './lib/metrics'
 
 const PriceChart = lazy(() => import('./components/PriceChart'))
@@ -68,7 +68,7 @@ function Market({ symbol, metrics, onAsk }: { symbol: string; metrics: Metrics; 
       <div role="group" aria-label="Latest price" className="sm:text-right">
         <p className="text-4xl font-semibold tracking-tight tabular-nums">{price === undefined ? '—' : money(price, currency)}</p>
         {change !== undefined && previousClose && <p className={`mt-1 text-sm font-semibold tabular-nums ${direction}`}>{change >= 0 ? '+' : '−'}{money(Math.abs(change), currency, { maximumFractionDigits: pricePrecision(previousClose) })} ({change >= 0 ? '+' : '−'}{Math.abs(change / previousClose * 100).toFixed(2)}%)</p>}
-        <p className="muted mt-1 text-xs">{tick && status === 'live' ? `Live, updated ${new Date(tick.timestamp).toLocaleTimeString()}` : 'Latest quote'}</p>
+        <p className="muted mt-1 text-xs">{tick && status === 'live' ? `Live, updated ${clockTime(tick.timestamp)}` : 'Latest quote'}</p>
       </div>
     </header>
     <Suspense fallback={<div className="card h-[clamp(26rem,64vh,41rem)] animate-pulse" role="status" aria-label="Loading chart" />}><PriceChart symbol={symbol} tick={tick} /></Suspense>

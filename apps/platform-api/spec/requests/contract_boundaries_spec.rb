@@ -316,6 +316,26 @@ RSpec.describe "OpenAPI product boundaries", type: :request do
     expect(JSON.parse(response.body)).to include("code" => "resource_conflict")
   end
 
+  it "rejects unknown symbols before saving them or spending report quota" do
+    allow(FundamentalsProvider.default).to receive(:fetch_many).and_return({})
+
+    [ [ "/v1/favorites", { symbol: "ZZZZQQ", instrument_type: "equity" } ], [ "/v1/reports", { symbol: "ZZZZQQ" } ] ].each do |path, params|
+      post path, params: params, headers: auth.merge("Idempotency-Key" => SecureRandom.uuid)
+      expect(response).to have_http_status(:unprocessable_content)
+      expect(JSON.parse(response.body).fetch("errors")).to include(include("pointer" => "/symbol", "detail" => "was not found"))
+    end
+    expect([ Favorite.count, Report.count, OutboxEvent.count, AiUsageWindow.count ]).to all(eq(0))
+  end
+
+  it "still saves symbols while the market data provider is unavailable" do
+    allow(FundamentalsProvider.default).to receive(:fetch_many).and_raise(FundamentalsProvider::Error, "provider outage")
+
+    post "/v1/favorites", params: { symbol: "AAPL", instrument_type: "equity" }, headers: auth.merge("Idempotency-Key" => SecureRandom.uuid)
+    expect(response).to have_http_status(:created)
+    post "/v1/reports", params: { symbol: "AAPL" }, headers: auth.merge("Idempotency-Key" => SecureRandom.uuid)
+    expect(response).to have_http_status(:accepted)
+  end
+
   it "rejects malformed separated symbols on write boundaries" do
     post "/v1/reports", params: { symbol: "BTC//USD" }, headers: write_headers
     expect(response).to have_http_status(:unprocessable_content)

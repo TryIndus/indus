@@ -11,6 +11,8 @@ module Fundamentals
       regularMarketVolume fiftyTwoWeekHigh fiftyTwoWeekLow shortName currency].freeze
     PRICE_FIELDS = %w[regularMarketPrice regularMarketDayHigh regularMarketDayLow fiftyTwoWeekHigh fiftyTwoWeekLow].freeze
     DEFAULT_TIMEOUT = 10
+    REQUEST_FAILURES = [ ArgumentError, IOError, JSON::ParserError, Net::HTTPBadResponse, Net::ProtocolError,
+      OpenSSL::SSL::SSLError, SocketError, SystemCallError, Timeout::Error ].freeze
     # Yahoo often omits total revenue; operating revenue then stands in for it. Earlier entries win.
     TIMESERIES_METRICS = {
       "trailingMarketCap" => "market_cap",
@@ -81,7 +83,7 @@ module Fundamentals
             source_reference: "yahoo:spark:#{symbol}") ]
         end
       end.to_h
-    rescue ArgumentError, JSON::ParserError, SocketError, SystemCallError, Timeout::Error => error
+    rescue *REQUEST_FAILURES => error
       raise Error, "fundamentals provider failed: #{error.class}"
     end
 
@@ -128,7 +130,7 @@ module Fundamentals
 
       FundamentalsSnapshot.new(symbol: snapshot.symbol, as_of: snapshot.as_of,
         metrics: snapshot.metrics.merge(metrics), source_reference: snapshot.source_reference)
-    rescue Error, ArgumentError, JSON::ParserError, SocketError, SystemCallError, Timeout::Error => error
+    rescue Error, *REQUEST_FAILURES => error
       Rails.logger.warn(event: "fundamentals_timeseries_unavailable", symbol: snapshot.symbol,
         error_class: error.class.name)
       snapshot
@@ -150,7 +152,7 @@ module Fundamentals
       quote = quotes.find { |candidate| candidate["symbol"] == provider_symbol } if quotes.is_a?(Array)
       profile = (quote || {}).slice("sector", "industry").select { |_, value| value.is_a?(String) && value.present? }
       snapshot.with(metrics: snapshot.metrics.merge(profile))
-    rescue Error, ArgumentError, JSON::ParserError, SocketError, SystemCallError, Timeout::Error => error
+    rescue Error, *REQUEST_FAILURES => error
       Rails.logger.warn(event: "company_profile_unavailable", symbol: snapshot.symbol, error_class: error.class.name)
       snapshot
     end
