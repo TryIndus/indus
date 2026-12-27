@@ -5,11 +5,11 @@
 //! once after draining, then bisects towards the limit and confirms it with a longer hold.
 use mdload::{
     Result, now_ns, save,
-    speed::{Limits, Outcome, Sample, StepResult, bisect, evaluate, nice},
+    speed::{Limits, Outcome, Sample, StepResult, bisect, evaluate, nice, per_core},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{Connection, PgConnection, PgPool};
 use std::{
     collections::HashMap,
     io::{BufRead, Seek, SeekFrom},
@@ -43,6 +43,7 @@ struct Config {
 
 #[derive(Default, Clone, Serialize)]
 struct Resources {
+    cpu_avg: HashMap<String, f64>,
     cpu_max: HashMap<String, f64>,
     memory_max: HashMap<String, f64>,
 }
@@ -315,6 +316,7 @@ impl Probe {
         let mut window = Vec::new();
         let mut latencies = Vec::new();
         let mut resources = Resources::default();
+        let mut cpu_sums: HashMap<String, (f64, f64)> = HashMap::new();
         let mut hist_start = None;
         let mut hist_end = Histograms::default();
         let mut tick = time::interval(Duration::from_secs(1));
@@ -331,11 +333,18 @@ impl Probe {
                 for (name, (cpu, mem)) in &self.latest_stats {
                     let c = resources.cpu_max.entry(name.clone()).or_default();
                     *c = c.max(*cpu);
+                    let sum = cpu_sums.entry(name.clone()).or_default();
+                    sum.0 += *cpu;
+                    sum.1 += 1.;
                     let m = resources.memory_max.entry(name.clone()).or_default();
                     *m = m.max(*mem);
                 }
             }
         }
+        resources.cpu_avg = cpu_sums
+            .into_iter()
+            .map(|(name, (sum, count))| (name, sum / count))
+            .collect();
         let result = evaluate(
             rate,
             &window,
@@ -400,6 +409,37 @@ impl Probe {
             }
         }
     }
+}
+
+/// Serial single-row commits per second: one connection, one durable commit at a time.
+/// This is the machine's own speed for the operation the pipeline depends on, so
+/// results from different machines can be compared relative to it.
+async fn calibrate(url: &str, seconds: u64) -> Result<f64> {
+    let mut db = PgConnection::connect(url).await?;
+    sqlx::query("CREATE SCHEMA mdload_calibration")
+        .execute(&mut db)
+        .await?;
+    sqlx::query(
+        "CREATE TABLE mdload_calibration.commits (id bigserial PRIMARY KEY, payload text NOT NULL)",
+    )
+    .execute(&mut db)
+    .await?;
+    let payload = "x".repeat(200);
+    let start = Instant::now();
+    let mut commits = 0u64;
+    while start.elapsed() < Duration::from_secs(seconds) {
+        sqlx::query("INSERT INTO mdload_calibration.commits (payload) VALUES ($1)")
+            .bind(&payload)
+            .execute(&mut db)
+            .await?;
+        commits += 1;
+    }
+    let rate = commits as f64 / start.elapsed().as_secs_f64();
+    sqlx::query("DROP SCHEMA mdload_calibration CASCADE")
+        .execute(&mut db)
+        .await?;
+    db.close().await?;
+    Ok(rate)
 }
 
 fn group(n: u64) -> String {
@@ -480,6 +520,16 @@ pub async fn run() -> Result<()> {
         "bar_percent": env("MDLOAD_BAR_PERCENT", 5u64),
     });
     let mut probe = Probe::new(cfg).await?;
+    let serial_commits = match &probe.cfg.database {
+        Some(url) if !probe.cfg.generator_only => {
+            println!("Calibrating: serial database commits on this machine…");
+            let rate = calibrate(url, env("MDLOAD_CALIBRATION_SECONDS", 5u64).max(1)).await?;
+            println!("  {rate:.0} commits/s on one connection");
+            Some(rate)
+        }
+        _ => None,
+    };
+    probe.cfg.deadline = Instant::now() + Duration::from_secs(max_minutes * 60);
     probe.post("/speedtest", plan.clone()).await?;
     let started_ns = now_ns();
     let cfg = &probe.cfg;
@@ -624,6 +674,7 @@ pub async fn run() -> Result<()> {
     let cfg = &probe.cfg;
     let best_step = best.map(|b| &steps[b]);
     let fail_step = first_fail.map(|f| &steps[f]);
+    let cpu_avg = |s: &Step, name: &str| s.resources.cpu_avg.get(name).copied().unwrap_or(0.);
     let unit = if cfg.generator_only {
         "generated"
     } else {
@@ -650,6 +701,18 @@ pub async fn run() -> Result<()> {
                     s.result.latency_ms.p99,
                     s.result.latency_ms.count
                 );
+                let service_cpu = cpu_avg(s, "market-data");
+                if let Some(rate) = per_core(measured, service_cpu) {
+                    println!(
+                        "  Service efficiency       : {rate:.0} events/s per core used ({service_cpu:.0}% of one core on average)"
+                    );
+                }
+                if let Some(serial) = serial_commits.filter(|v| *v > 0.) {
+                    println!(
+                        "  Against this machine     : {:.2} events stored per serial database commit ({serial:.0} commits/s)",
+                        measured / serial
+                    );
+                }
             }
         }
         None => println!(
@@ -705,7 +768,18 @@ pub async fn run() -> Result<()> {
         "generator_only": cfg.generator_only,
         "plan": plan,
         "limits": cfg.limits,
-        "max_sustained": best_step.map(|s| json!({"rate": s.result.rate, "stored_per_s": s.result.stored_rate, "sent_per_s": s.result.sent_rate, "latency_ms": s.result.latency_ms})),
+        "calibration": {"serial_commits_per_s": serial_commits},
+        "max_sustained": best_step.map(|s| json!({
+            "rate": s.result.rate,
+            "hold_seconds": s.result.seconds,
+            "stored_per_s": s.result.stored_rate,
+            "sent_per_s": s.result.sent_rate,
+            "latency_ms": s.result.latency_ms,
+            "service_cpu_avg_percent": cpu_avg(s, "market-data"),
+            "database_cpu_avg_percent": cpu_avg(s, "postgres"),
+            "stored_per_s_per_service_core": per_core(s.result.stored_rate, cpu_avg(s, "market-data")),
+            "stored_per_serial_commit": serial_commits.filter(|v| *v > 0.).map(|v| s.result.stored_rate / v),
+        })),
         "peak_stored_per_second": probe.peak_stored_per_second,
         "first_failure": fail_step.map(|f| json!({"rate": f.result.rate, "reasons": f.result.reasons, "bottleneck": bottleneck(cfg, f, probe.queue_capacity)})),
         "ending": ending,

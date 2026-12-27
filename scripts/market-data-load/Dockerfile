@@ -3,8 +3,12 @@ RUN apt-get update && apt-get install --yes --no-install-recommends cmake libcur
 WORKDIR /workspace
 COPY services/market-data services/market-data
 COPY scripts/market-data-load scripts/market-data-load
-RUN cargo build --locked --release --manifest-path scripts/market-data-load/Cargo.toml
+ARG CARGO_BUILD_JOBS=2
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/workspace/scripts/market-data-load/target \
+    CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS cargo build --locked --release --manifest-path scripts/market-data-load/Cargo.toml \
+    && cp scripts/market-data-load/target/release/mdload /usr/local/bin/mdload
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install --yes --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
-COPY --from=build /workspace/scripts/market-data-load/target/release/mdload /usr/local/bin/mdload
+COPY --from=build /usr/local/bin/mdload /usr/local/bin/mdload
 ENTRYPOINT ["mdload"]

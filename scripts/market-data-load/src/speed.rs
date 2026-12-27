@@ -195,6 +195,12 @@ pub fn evaluate(
     result
 }
 
+/// Events per second for each fully used core, from average container CPU in percent.
+/// Returns `None` when CPU telemetry is missing or too small to divide by.
+pub fn per_core(rate: f64, cpu_percent: f64) -> Option<f64> {
+    (cpu_percent >= 1.).then(|| rate / (cpu_percent / 100.))
+}
+
 /// Rounds to two significant figures so step rates read like a speed test.
 pub fn nice(rate: u64) -> u64 {
     if rate < 100 {
@@ -313,6 +319,13 @@ mod tests {
     fn generator_only_ignores_service_counters() {
         let r = evaluate(1000, &window(1000, 0., 10), vec![], true, Limits::default());
         assert_eq!(r.outcome, Outcome::Pass, "{:?}", r.reasons);
+    }
+
+    #[test]
+    fn efficiency_needs_cpu_telemetry() {
+        assert_eq!(per_core(1500., 60.), Some(2500.));
+        assert_eq!(per_core(1500., 200.), Some(750.));
+        assert_eq!(per_core(1500., 0.), None);
     }
 
     #[test]

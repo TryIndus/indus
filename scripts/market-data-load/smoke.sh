@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# MVP correctness validation; these short runs cannot establish capacity.
+# Correctness check for both transports; these short runs cannot establish capacity.
 set -euo pipefail
 dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 smoke_root="$dir/runs/smoke-$(date -u +%Y%m%dT%H%M%SZ)"
@@ -21,4 +21,4 @@ for transport in postgres kafka; do
   done
   printf '%s: exact durable reconciliation, both symbols and cursor reconnects verified; performance verdict %s\n' "$transport" "$(jq -r '.verdict' "$run_dir/plateau.json")"
 done
-printf 'MVP smoke artifacts: %s\n' "$smoke_root"
+printf 'Smoke artifacts: %s\n' "$smoke_root"

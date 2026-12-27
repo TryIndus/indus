@@ -11,7 +11,9 @@ Usage: scripts/market-data-load/speedtest.sh [options]
 
   --transport postgres|kafka  Event transport to test (default: postgres, as production)
   --generator-only            Measure the load generator alone against a null consumer
-  --unconstrained             Remove the production-shaped CPU and memory limits
+  --service-cpus N            Dedicated cores for market-data (default 1)
+  --db-cpus N                 Dedicated cores for PostgreSQL (default 1)
+  --unconstrained             Remove CPU pinning and all limits (not comparable across machines)
   --db-latency-ms N           Add N ms of service-to-database latency (approximates RDS)
   --start-rate N              First step in events/s (default 200)
   --max-rate N                Highest rate to try (default 50000)
@@ -19,14 +21,19 @@ Usage: scripts/market-data-load/speedtest.sh [options]
   --p99-ms N                  Schedule-to-insert p99 limit for a step to pass (default 1000)
   --hot                       Zipf hot-symbol mix instead of uniform
   --max-minutes N             Stop ramping after N minutes (default 15)
+
+The standard layout gives market-data, PostgreSQL, the Kafka broker and the load tools
+separate cores, so the test needs 4 cores by default and never shares one between them.
 USAGE
 }
 
-transport=postgres generator_only=false profile=prod-shaped latency=0
+transport=postgres generator_only=false profile=standard latency=0 service_cpus=1 db_cpus=1
 while (( $# )); do
   case $1 in
     --transport) transport=${2:?}; shift 2 ;;
     --generator-only) generator_only=true; shift ;;
+    --service-cpus) service_cpus=${2:?}; shift 2 ;;
+    --db-cpus) db_cpus=${2:?}; shift 2 ;;
     --unconstrained) profile=unconstrained; shift ;;
     --db-latency-ms) latency=${2:?}; shift 2 ;;
     --start-rate) export MDLOAD_START_RATE=${2:?}; shift 2 ;;
@@ -41,6 +48,12 @@ while (( $# )); do
 done
 if [[ $transport != postgres && $transport != kafka ]]; then echo "--transport must be postgres or kafka" >&2; exit 64; fi
 if ! [[ $latency =~ ^[0-9]+$ ]]; then echo "--db-latency-ms must be a whole number" >&2; exit 64; fi
+if ! [[ $service_cpus =~ ^[1-9][0-9]*$ && $db_cpus =~ ^[1-9][0-9]*$ ]]; then
+  echo "--service-cpus and --db-cpus must be whole numbers of at least 1" >&2; exit 64
+fi
+min_free_gb=${MDLOAD_MIN_FREE_GB:-10}
+if ! [[ $min_free_gb =~ ^[1-9][0-9]*$ ]]; then echo "MDLOAD_MIN_FREE_GB must be a whole number of at least 1" >&2; exit 64; fi
+min_free_kb=$((min_free_gb * 1048576))
 
 if ! docker info >/dev/null 2>&1; then echo "Docker is not running. Start Docker Desktop and try again." >&2; exit 1; fi
 for image in indus-mdload:local indus-mdload-market-data:local; do
@@ -54,25 +67,41 @@ for port in 25432 29092 28081 28090 28474; do
   fi
 done
 free_kb=$(df -Pk "$root" | awk 'NR==2 {print $4}')
-if (( free_kb < 10485760 )); then echo "Less than 10 GiB of disk free; not starting." >&2; exit 1; fi
+if (( free_kb < min_free_kb )); then echo "Less than $min_free_gb GiB of disk free; not starting." >&2; exit 1; fi
 
 export COMPOSE_PROJECT_NAME=indus-mdload
 export MDLOAD_TRANSPORT=$transport MDLOAD_PROFILE=$profile MDLOAD_LATENCY_MS=$latency MDLOAD_GENERATOR_ONLY=$generator_only
 export MDLOAD_SYMBOLS=${MDLOAD_SYMBOLS:-$(docker run --rm indus-mdload:local symbols)}
 suffix=$transport
 if [[ $generator_only == true ]]; then suffix=generator; fi
-MDLOAD_RUN_DIR="$dir/runs/speedtest-$(date -u +%Y%m%dT%H%M%SZ)-$suffix"
-export MDLOAD_RUN_DIR
+export MDLOAD_RUN_DIR=${MDLOAD_RUN_DIR:-"$dir/runs/speedtest-$(date -u +%Y%m%dT%H%M%SZ)-$suffix"}
+if [[ $MDLOAD_RUN_DIR != /* || -e $MDLOAD_RUN_DIR ]]; then
+  echo "MDLOAD_RUN_DIR must be an absolute path that does not exist yet" >&2; exit 64
+fi
 mkdir -p "$MDLOAD_RUN_DIR"
 
 cpus=$(docker info --format '{{.NCPU}}')
-export MDLOAD_TARGET_CPU_BUDGET=${MDLOAD_TARGET_CPUS:-2} MDLOAD_DB_CPU_BUDGET=${MDLOAD_DB_CPUS:-2}
 if [[ $profile == unconstrained ]]; then
   export MDLOAD_DB_CPUS=0 MDLOAD_DB_MEMORY=0 MDLOAD_SOURCE_CPUS=0 MDLOAD_TARGET_CPUS=0 MDLOAD_TARGET_MEMORY=0 MDLOAD_BROKER_CPUS=0
-  export MDLOAD_SOURCE_CPUSET="" MDLOAD_TARGET_CPUSET="" MDLOAD_TOOL_CPUSET=""
+  export MDLOAD_TARGET_CPUSET="" MDLOAD_DB_CPUSET="" MDLOAD_BROKER_CPUSET="" MDLOAD_SOURCE_CPUSET="" MDLOAD_TOOL_CPUSET="" MDLOAD_PROXY_CPUSET=""
   export MDLOAD_TARGET_CPU_BUDGET=$cpus MDLOAD_DB_CPU_BUDGET=$cpus
+else
+  # Cores in order: market-data, PostgreSQL, Kafka broker, load tools.
+  needed=$((service_cpus + db_cpus + 2))
+  if (( cpus < needed )); then
+    echo "This layout needs $needed CPUs and Docker has $cpus. Use a larger machine or fewer dedicated cores." >&2; exit 1
+  fi
+  export MDLOAD_TARGET_CPUS=$service_cpus MDLOAD_DB_CPUS=$db_cpus MDLOAD_BROKER_CPUS=1 MDLOAD_SOURCE_CPUS=1
+  export MDLOAD_TARGET_CPU_BUDGET=$service_cpus MDLOAD_DB_CPU_BUDGET=$db_cpus
+  export MDLOAD_TARGET_CPUSET="0-$((service_cpus - 1))"
+  export MDLOAD_DB_CPUSET="$service_cpus-$((service_cpus + db_cpus - 1))"
+  export MDLOAD_BROKER_CPUSET=$((service_cpus + db_cpus))
+  tools=$((service_cpus + db_cpus + 1))
+  export MDLOAD_SOURCE_CPUSET=$tools MDLOAD_TOOL_CPUSET=$tools MDLOAD_PROXY_CPUSET=$tools
 fi
-if (( cpus < 8 )); then export MDLOAD_SOURCE_CPUSET="" MDLOAD_TARGET_CPUSET="" MDLOAD_TOOL_CPUSET=""; fi
+# The latency proxy sits in the database path only when latency was asked for.
+export MDLOAD_DB_HOST=postgres
+if (( latency > 0 )); then export MDLOAD_DB_HOST=toxiproxy; fi
 
 compose=(docker compose -p indus-mdload -f "$dir/compose.yaml")
 if [[ $transport == kafka ]]; then compose+=(--profile kafka); fi
@@ -134,7 +163,7 @@ sampler() {
       | jq -c --argjson at "$(date +%s)" '{at:$at,name:.Name,cpu:((.CPUPerc|rtrimstr("%")|tonumber)? // 0),mem:((.MemPerc|rtrimstr("%")|tonumber)? // 0)}' 2>/dev/null || true)
     if [[ -n $sample ]]; then printf '%s\n' "$sample" >> "$MDLOAD_RUN_DIR/stats.jsonl"; fi
     free=$(df -Pk "$root" | awk 'NR==2 {print $4}')
-    if (( free < 10485760 )); then abort "host disk fell below 10 GiB"; fi
+    if (( free < min_free_kb )); then abort "host disk fell below $min_free_gb GiB"; fi
     mem=$(printf '%s\n' "$sample" | jq -s '[.[] | select(.name | contains("market-data")) | .mem] | max // 0' 2>/dev/null || echo 0)
     if awk "BEGIN {exit !($mem > 90)}"; then abort "market-data memory above 90% of its limit"; fi
     sleep 1

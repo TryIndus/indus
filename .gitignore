@@ -57,7 +57,6 @@ next-env.d.ts
 # local AWS follow-up notes
 AWS_TODO.md
 
-# Local event-pipeline measurements and compiled load tooling
+# Local event-pipeline measurements and build output
 /scripts/market-data-load/runs/
-/scripts/market-data-load/.build/
 /scripts/market-data-load/target/
