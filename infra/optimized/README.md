@@ -9,16 +9,17 @@ repositories, VPC, EC2 host, standard RDS PostgreSQL database, S3 artifact
 bucket, Cognito pool, secrets, and deployment workflow. It never uses a
 Terraform remote-state reference to main.
 
-The runtime is deliberately single-host and single-AZ: one `t3a.medium`
+The runtime is deliberately single-host and single-AZ: one `t3a.small`
 EC2 host, local persistent Valkey, and one `db.t4g.micro`
 RDS instance. The database subnet group includes a second empty
 subnet in a second AZ because RDS requires it; it does not create a standby.
 There is no EKS, Aurora, RDS Proxy, MSK, ElastiCache, ALB, CloudFront, or NAT
 gateway.
 
-The host keeps 4 GiB of memory for the complete multi-process container set.
-Do not reduce it to `t3a.small` without measured memory headroom and an
-approved load test.
+The host has 2 GiB of memory for the complete multi-process container set. From
+November 28 to December 27, 2026, the 4 GiB host used at most 1.25 GiB in its
+10-minute `sar` readings, including report runs and releases. Move back to
+`t3a.medium` if a process is OOM killed or Sidekiq stops draining its queue.
 
 The host retains an Elastic IP because the production apex record points
 directly to it. There is no separate `optimized.tryindus.ca` hosted zone or
