@@ -18,6 +18,7 @@ Usage: scripts/market-data-load/speedtest.sh [options]
   --start-rate N              First step in events/s (default 200)
   --max-rate N                Highest rate to try (default 50000)
   --step-seconds N            Seconds per step (default 15)
+  --confirm-seconds N         Seconds the final rate must hold (default 90)
   --p99-ms N                  Schedule-to-insert p99 limit for a step to pass (default 1000)
   --hot                       Zipf hot-symbol mix instead of uniform
   --max-minutes N             Stop ramping after N minutes (default 15)
@@ -39,6 +40,7 @@ while (( $# )); do
     --start-rate) export MDLOAD_START_RATE=${2:?}; shift 2 ;;
     --max-rate) export MDLOAD_MAX_RATE=${2:?}; shift 2 ;;
     --step-seconds) export MDLOAD_STEP_SECONDS=${2:?}; shift 2 ;;
+    --confirm-seconds) export MDLOAD_CONFIRM_SECONDS=${2:?}; shift 2 ;;
     --p99-ms) export MDLOAD_P99_MS=${2:?}; shift 2 ;;
     --hot) export MDLOAD_HOT=true; shift ;;
     --max-minutes) export MDLOAD_MAX_MINUTES=${2:?}; shift 2 ;;

@@ -62,7 +62,7 @@ burstable, install Docker and `jq`, clone the repository and run the same two co
 Set `MDLOAD_HOST_LABEL` to the instance type so that the report names it. Copy
 `scripts/market-data-load/runs/` off the instance before terminating it.
 
-A single speed test takes about 5 to 10 minutes, so the default six runs take up to an hour.
+A single speed test takes about 6 to 15 minutes, so the default six runs can take over an hour.
 
 ## How a speed test decides
 
@@ -75,7 +75,10 @@ A single speed test takes about 5 to 10 minutes, so the default six runs take up
 3. A failed step is repeated once after the backlog drains, so one noisy second cannot end
    the test.
 4. The tool narrows the gap between the best pass and the first failure to 10%, then
-   confirms the rate with a step twice as long. It steps down 10% at most twice.
+   confirms the rate by holding it for `--confirm-seconds` (default 90). At high write rates
+   PostgreSQL checkpoints about every 30 seconds and slows down each time, which a short
+   step can miss. If the rate does not hold, the tool steps down 10% and tries again, up to
+   10 times.
 5. After a final drain it compares events sent with rows stored. Event IDs are unique, so
    any difference is an unaccounted event.
 
