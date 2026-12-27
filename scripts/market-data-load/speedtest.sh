@@ -107,7 +107,7 @@ compose=(docker compose -p indus-mdload -f "$dir/compose.yaml")
 if [[ $transport == kafka ]]; then compose+=(--profile kafka); fi
 if [[ $generator_only == true ]]; then compose+=(--profile sink); fi
 
-# shellcheck disable=SC2329 # invoked by the EXIT trap
+# shellcheck disable=SC2317,SC2329 # invoked by the EXIT trap
 cleanup() {
   if [[ -n ${sampler_pid:-} ]]; then kill "$sampler_pid" 2>/dev/null || true; wait "$sampler_pid" 2>/dev/null || true; fi
   "${compose[@]}" logs --no-color > "$MDLOAD_RUN_DIR/containers.log" 2>&1 || true
