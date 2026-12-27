@@ -39,6 +39,10 @@ describe('authentication adapter selection', () => {
     await expect(auth.completeGoogleSignIn(query)).rejects.toThrow()
     expect(fetchMock).toHaveBeenCalledOnce()
     await expect(auth.signOut()).resolves.toBe(true)
+    const [revokeUrl, revoke] = fetchMock.mock.calls[1] as unknown as [string, { headers: Record<string, string>, body: string }]
+    expect(revokeUrl).toBe('https://cognito-idp.us-east-1.amazonaws.com/')
+    expect(revoke.headers['X-Amz-Target']).toBe('AWSCognitoIdentityProviderService.RevokeToken')
+    expect(JSON.parse(revoke.body)).toEqual({ Token: 'refresh', ClientId: 'example-client' })
     expect(assign).toHaveBeenLastCalledWith('https://indus.auth.us-east-1.amazoncognito.com/logout?client_id=example-client&logout_uri=https%3A%2F%2Findus.test%2Fauth')
     await expect(auth.getUser()).resolves.toBeNull()
   })
@@ -135,6 +139,15 @@ describe('authentication adapter selection', () => {
     const auth = configuredAdapter()
     await expect(auth.passwordSignIn('user@example.test', 'Password123!Secure'))
       .rejects.toThrow('Multi-factor authentication is still enabled')
+  })
+
+  it('signs this device out even when Cognito cannot be reached', async () => {
+    const { auth, url } = await startedGoogleSignIn()
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ id_token: token({ sub: 'user-1', 'cognito:username': 'google_123' }), access_token: token({ sub: 'user-1' }), refresh_token: 'refresh' }) })))
+    await auth.completeGoogleSignIn(new URLSearchParams({ code: 'one-time', state: url.searchParams.get('state')! }))
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('offline') }))
+    await expect(auth.signOut()).resolves.toBe(true)
+    await expect(auth.getUser()).resolves.toBeNull()
   })
 
   it('reads and clears a valid Cognito password session', async () => {
