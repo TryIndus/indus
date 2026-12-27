@@ -32,9 +32,10 @@ const callbackUrl = () => `${window.location.origin}/auth/callback`
 
 class CognitoAuthAdapter implements AuthAdapter {
   private readonly pool: CognitoUserPool
+  private readonly endpoint: string
   private readonly hostedUi: string | undefined
 
-  constructor(pool: CognitoUserPool, hostedUi?: string) { this.pool = pool; this.hostedUi = hostedUi }
+  constructor(pool: CognitoUserPool, endpoint: string, hostedUi?: string) { this.pool = pool; this.endpoint = endpoint; this.hostedUi = hostedUi }
 
   get googleSignInAvailable() { return Boolean(this.hostedUi) }
 
@@ -91,12 +92,28 @@ class CognitoAuthAdapter implements AuthAdapter {
 
   async signOut() {
     const user = this.pool.getCurrentUser()
+    const refreshToken = (await this.passwordSession())?.getRefreshToken?.()?.getToken()
+    // This device is signed out first, whatever Cognito answers.
     user?.signOut()
+    if (refreshToken) await this.revoke(refreshToken)
     // The hosted domain keeps its own session, which would sign the next Google user in as this one.
     if (!this.hostedUi || !user?.getUsername().toLowerCase().startsWith('google_')) return false
     window.location.assign(`${this.hostedUi}/logout?${new URLSearchParams({ client_id: this.pool.getClientId(), logout_uri: `${window.location.origin}/auth` })}`)
     return true
   }
+
+  /** Ends the session at Cognito too, so a copied refresh token stops working. */
+  private async revoke(token: string) {
+    try {
+      await fetch(this.endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-amz-json-1.1', 'X-Amz-Target': 'AWSCognitoIdentityProviderService.RevokeToken' },
+        body: JSON.stringify({ Token: token, ClientId: this.pool.getClientId() }),
+        signal: AbortSignal.timeout(3_000),
+      })
+    } catch { /* Signing out must finish while offline; the token then expires on its own. */ }
+  }
+
   async accessToken() { return (await this.passwordSession())?.getAccessToken().getJwtToken() ?? null }
 
   async passwordSignIn(email: string, password: string) {
@@ -181,5 +198,5 @@ export function createAuthAdapter(): AuthAdapter {
 
   const userPoolId = new URL(authority).pathname.replace(/^\//, '')
   const pool = new CognitoUserPool({ UserPoolId: userPoolId, ClientId: clientId })
-  return new CognitoAuthAdapter(pool, import.meta.env.VITE_COGNITO_HOSTED_UI || undefined)
+  return new CognitoAuthAdapter(pool, `${new URL(authority).origin}/`, import.meta.env.VITE_COGNITO_HOSTED_UI || undefined)
 }

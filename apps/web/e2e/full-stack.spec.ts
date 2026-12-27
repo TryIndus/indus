@@ -101,6 +101,22 @@ test.describe('Chromium full-stack journeys', () => {
     await expect(page.getByRole('button', { name: /Resend in 30s/ })).toBeDisabled()
   })
 
+  test('runs under the production content security policy without a violation', async ({ context, page }) => {
+    await authenticate(context)
+    await page.addInitScript(() => {
+      const blocked: string[] = []
+      Object.assign(window, { blocked })
+      document.addEventListener('securitypolicyviolation', event => blocked.push(`${event.violatedDirective} ${event.blockedURI}`))
+    })
+    for (const path of ['/', '/privacy', '/dashboard', '/company/AAPL', '/reports']) {
+      const response = await page.goto(path)
+      expect(response?.headers()['content-security-policy']).toContain("script-src 'self'")
+      if (path === '/company/AAPL') await expect(page.getByRole('region', { name: 'AAPL price chart' })).toBeVisible()
+      await page.waitForLoadState('networkidle')
+      expect(await page.evaluate(() => (window as unknown as { blocked: string[] }).blocked), path).toEqual([])
+    }
+  })
+
   test('persists a favorite and generates an evidence-backed brief through Rails', async ({ context, page }) => {
     await authenticate(context)
     await page.goto('/favorites')

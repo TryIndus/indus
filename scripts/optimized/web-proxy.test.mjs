@@ -121,6 +121,7 @@ test('optimized proxy hostname routing over HTTP and verified HTTPS', { timeout:
       assert.equal(response.headers.location, undefined);
       assert.equal(response.body, 'Indus proxy test shell');
       assert.equal(response.headers['strict-transport-security'], 'max-age=31536000; includeSubDomains');
+      assert.match(response.headers['content-security-policy'], /script-src 'self';.*frame-ancestors 'none'/);
     }
   });
 

@@ -18,11 +18,13 @@ module V1
       end
 
       as_of = attributes[:as_of].present? ? Time.iso8601(attributes[:as_of]) : Time.current
-      AiUsageLimiter.new(user: Current.user, operation: "explanation").consume!
-      snapshot = FundamentalsProvider.default.fetch(symbol: symbol)
-      execution = ModelGateway.default.execute(task: "metric_explanations",
-        input: { symbol: symbol, metrics: metrics, as_of: as_of.iso8601 },
-        evidence: ModelEvidence.for_fundamentals(snapshot))
+      snapshot, execution = AiSlots.default.hold(Current.user.id) do
+        AiUsageLimiter.new(user: Current.user, operation: "explanation").consume!
+        fundamentals = FundamentalsProvider.default.fetch(symbol: symbol)
+        [ fundamentals, ModelGateway.default.execute(task: "metric_explanations",
+          input: { symbol: symbol, metrics: metrics, as_of: as_of.iso8601 },
+          evidence: ModelEvidence.for_fundamentals(fundamentals)) ]
+      end
       answer = { as_of: as_of.iso8601, explanations: execution.payload.fetch("explanations") }
       # During a provider outage some figures are missing. Do not keep an answer written without them.
       complete = metrics.none? { |metric| snapshot.metrics[metric].nil? }
@@ -33,6 +35,8 @@ module V1
     end
 
     private
+
+    def waits_on_model? = true
 
     def normalized_symbol(value)
       value.to_s.upcase.tap do |symbol|
