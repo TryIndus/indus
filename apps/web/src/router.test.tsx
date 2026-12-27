@@ -670,6 +670,19 @@ describe('application routing', () => {
     expect(mutation).toHaveBeenCalledWith('/v1/favorites', 'POST', { symbol: 'BTC/USD', instrument_type: 'crypto' }, expect.any(String))
   })
 
+  it.each([['/favorites', 'Symbol', 'Add'], ['/reports', 'Company symbol', 'Generate']])('explains an unknown ticker on %s', async (path, field, button) => {
+    await renderPath(path, true, path === '/reports' ? () => ({ next_cursor: null, items: [] }) : undefined, async () => { throw new ApiError('invalid', 422) })
+    fireEvent.change(await screen.findByLabelText(field), { target: { value: 'ZZZZQQ' } })
+    fireEvent.click(screen.getByRole('button', { name: button }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('That symbol was not found')
+  })
+
+  it('leaves the unfinished portfolios page out of the menu', async () => {
+    await renderPath('/dashboard', true)
+    expect(await screen.findByRole('link', { name: 'Reports' })).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Portfolios' })).not.toBeInTheDocument()
+  })
+
   it('lets the display name be cleared and retyped', async () => {
     await renderPath('/settings', true, undefined, (_path, _method, body) => ({ ...responseFor('/v1/me') as object, ...body as object }))
     const input = await screen.findByLabelText('Display name')
