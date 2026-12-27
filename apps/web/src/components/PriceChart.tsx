@@ -4,7 +4,7 @@ import { Maximize2, ZoomIn, ZoomOut } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useAppContext } from '../app-context'
 import { isMissing, marketBarsSchema, retryTransient, type MarketBars } from '../lib/api'
-import { CHART_RANGES, chartBars, liveBar, pricePrecision, type ChartBar, type ChartRange } from '../lib/chart'
+import { barTime, CHART_RANGES, chartBars, chartZone, liveBar, pricePrecision, type ChartBar, type ChartRange } from '../lib/chart'
 import { money } from '../lib/format'
 import type { PriceTick } from '../lib/market-stream'
 
@@ -41,8 +41,9 @@ function ChartView({ symbol, range, tick, onRange }: { symbol: string; range: Ch
   const moved = useRef(false)
   const loadOlder = useRef<() => void>(() => undefined)
 
-  const bars = useMemo(() => latest.data ? chartBars([...older, latest.data]) : [], [older, latest.data])
   const intraday = CHART_RANGES.some(item => item.value === range && item.intraday)
+  const timezone = latest.data && chartZone(latest.data.timezone, intraday)
+  const bars = useMemo(() => latest.data ? chartBars([...older, latest.data], timezone) : [], [older, latest.data, timezone])
 
   useEffect(() => {
     loadOlder.current = () => {
@@ -107,7 +108,6 @@ function ChartView({ symbol, range, tick, onRange }: { symbol: string; range: Ch
     if (added > 0 && visible) scale.setVisibleLogicalRange({ from: visible.from + added, to: visible.to + added })
   }, [bars])
 
-  const timezone = latest.data?.timezone
   useEffect(() => {
     const current = chart.current
     const last = drawn.current.at(-1)
@@ -150,7 +150,7 @@ function ChartView({ symbol, range, tick, onRange }: { symbol: string; range: Ch
     </div>
     <dl className="flex min-h-9 flex-wrap items-center gap-x-4 gap-y-1 px-4 pt-3 text-xs tabular-nums sm:px-5">
       {shown && <>
-        <div><dt className="sr-only">Time</dt><dd className="muted">{barTime(shown.time, intraday)}</dd></div>
+        <div><dt className="sr-only">Time</dt><dd className="muted">{barTime(shown.time, intraday, timezone ?? 'UTC')}</dd></div>
         {([['O', 'Open', shown.open], ['H', 'High', shown.high], ['L', 'Low', shown.low], ['C', 'Close', shown.close]] as const).map(([short, name, value]) => <div key={name} className="flex gap-1.5"><dt className="muted"><abbr title={name} className="no-underline">{short}</abbr></dt><dd>{money(value, currency)}</dd></div>)}
         <div className="flex gap-1.5"><dt className="muted"><abbr title="Volume" className="no-underline">Vol</abbr></dt><dd>{new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 }).format(shown.volume)}</dd></div>
       </>}
@@ -166,8 +166,4 @@ function ChartView({ symbol, range, tick, onRange }: { symbol: string; range: Ch
 
 function ChartButton({ label, onClick, children }: { label: string; onClick: () => void; children: React.ReactNode }) {
   return <button type="button" aria-label={label} title={label} onClick={onClick} className="grid size-8 place-items-center rounded-lg text-muted-foreground hover:bg-secondary hover:text-foreground">{children}</button>
-}
-
-function barTime(time: number, intraday: boolean): string {
-  return new Date(time * 1000).toLocaleString('en-US', { timeZone: 'UTC', year: 'numeric', month: 'short', day: 'numeric', ...(intraday ? { hour: 'numeric', minute: '2-digit' } : {}) })
 }

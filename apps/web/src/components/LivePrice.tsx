@@ -1,6 +1,6 @@
 import { RadioTower } from 'lucide-react'
 import { useLivePrice } from '../hooks/use-live-price'
-import { money } from '../lib/format'
+import { clockTime, money } from '../lib/format'
 
 const statusCopy = {
   connecting: 'Connecting securely',
@@ -21,6 +21,6 @@ export function LivePriceCard({ symbol, fallbackPrice, currency }: { symbol: str
     </div>
     <p className="muted mt-3 text-sm">{symbol}</p>
     <p className="mt-1 text-3xl font-semibold">{shownPrice === undefined ? '—' : money(shownPrice, currency)}</p>
-    <p className="muted mt-2 text-xs">{tick ? `Updated ${new Date(tick.timestamp).toLocaleTimeString()}` : fallbackPrice === undefined ? 'Waiting for the next normalized market event.' : 'Provider quote shown while the live feed connects.'}</p>
+    <p className="muted mt-2 text-xs">{tick ? `Updated ${clockTime(tick.timestamp)}` : fallbackPrice === undefined ? 'Waiting for the next normalized market event.' : 'Provider quote shown while the live feed connects.'}</p>
   </section>
 }
