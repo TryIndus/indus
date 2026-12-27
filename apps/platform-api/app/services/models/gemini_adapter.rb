@@ -2,9 +2,11 @@ require "net/http"
 
 module Models
   class GeminiAdapter
-    DEFAULT_MODEL = "gemini-3.8-flash".freeze
-    # Used when the main model is overloaded, too slow, or out of quota; those limits apply per model.
-    DEFAULT_FALLBACK_MODEL = "gemini-3.5-flash-lite".freeze
+    # Quotas and overloads apply per model. On the free tier each Flash-Lite model allows 500 requests a day and the
+    # larger Flash models allow 20, so only reports, which are rare and long, start with a larger one.
+    DEFAULT_MODEL = "gemini-3.5-flash-lite".freeze
+    DEFAULT_FALLBACK_MODEL = "gemini-3.1-flash-lite".freeze
+    DEFAULT_REPORT_MODEL = "gemini-3.8-flash".freeze
     FALLBACK_STATUSES = %w[429 503].freeze
 
     DEFAULT_OUTPUT_TOKENS = 2048
@@ -16,19 +18,23 @@ module Models
     READ_TIMEOUTS = { "research_report" => 27 }.freeze
     # Someone is waiting on these, so move on from a hanging main model sooner.
     INTERACTIVE_FIRST_TIMEOUT = 12
-    # Overloads often clear within a second. Reports are retried by their job instead.
-    OVERLOAD_RETRY_DELAY = 1
+    # An overload often clears within seconds, so try the models again after each of these waits. No new round starts
+    # after the window, because someone is waiting. Reports are retried by their job instead.
+    OVERLOAD_RETRY_DELAYS = [ 1, 3, 6 ].freeze
+    OVERLOAD_RETRY_WINDOW = 20
 
     def self.from_env
       new(api_key: ENV.fetch("GEMINI_API_KEY"), model: ENV.fetch("GEMINI_MODEL", DEFAULT_MODEL),
-        fallback_model: ENV.fetch("GEMINI_FALLBACK_MODEL", DEFAULT_FALLBACK_MODEL))
+        fallback_model: ENV.fetch("GEMINI_FALLBACK_MODEL", DEFAULT_FALLBACK_MODEL),
+        report_model: ENV.fetch("GEMINI_REPORT_MODEL", DEFAULT_REPORT_MODEL))
     rescue KeyError
       raise ModelGateway::Error.new(:configuration, "model provider is not configured")
     end
 
-    def initialize(api_key:, model:, fallback_model: nil, transport: Net::HTTP)
+    def initialize(api_key:, model:, fallback_model: nil, report_model: nil, transport: Net::HTTP)
       @api_key = api_key
       @models = [ model, fallback_model ].compact.uniq
+      @report_models = [ report_model, model ].compact.uniq
       @transport = transport
     end
 
@@ -60,20 +66,37 @@ module Models
     private
 
     def request_with_fallback(body, purpose)
-      final_timeout = READ_TIMEOUTS.fetch(purpose, DEFAULT_READ_TIMEOUT)
-      first_timeout = READ_TIMEOUTS.fetch(purpose, INTERACTIVE_FIRST_TIMEOUT)
-      @models.each do |model|
-        last = model == @models.last
-        response = post(model, body, last ? final_timeout : first_timeout)
-        if last && response.code == "503" && !READ_TIMEOUTS.key?(purpose)
-          sleep OVERLOAD_RETRY_DELAY
-          response = post(model, body, final_timeout)
-        end
-        return [ model, response ] if last || FALLBACK_STATUSES.exclude?(response.code)
+      return try_models(@report_models, body, READ_TIMEOUTS.fetch(purpose)) if READ_TIMEOUTS.key?(purpose)
+
+      started = monotonic_now
+      model, response = try_models(@models, body, INTERACTIVE_FIRST_TIMEOUT, DEFAULT_READ_TIMEOUT)
+      OVERLOAD_RETRY_DELAYS.each do |delay|
+        break if response.code != "503" || monotonic_now - started + delay > OVERLOAD_RETRY_WINDOW
+
+        sleep delay
+        model, response = try_models(@models, body, INTERACTIVE_FIRST_TIMEOUT)
+      end
+      [ model, response ]
+    end
+
+    # Returns the first answer that another model could not improve on.
+    def try_models(models, body, timeout, last_timeout = timeout)
+      overloaded = nil
+      models.each do |model|
+        last = model == models.last
+        response = post(model, body, last ? last_timeout : timeout)
+        return [ model, response ] if FALLBACK_STATUSES.exclude?(response.code)
+
+        # An overload is worth retrying even when the other model is out of quota.
+        overloaded ||= [ model, response ] if response.code == "503"
+        return overloaded || [ model, response ] if last
       rescue Net::ReadTimeout
-        raise if last
+        raise if last && overloaded.nil?
+        return overloaded if last
       end
     end
+
+    def monotonic_now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
     def post(model, body, read_timeout)
       uri = URI("https://generativelanguage.googleapis.com/v1beta/models/#{model}:generateContent")
