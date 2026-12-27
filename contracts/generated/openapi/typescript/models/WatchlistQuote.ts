@@ -43,6 +43,12 @@ export interface WatchlistQuote {
      * @memberof WatchlistQuote
      */
     changePercent: number;
+    /**
+     *
+     * @type {string}
+     * @memberof WatchlistQuote
+     */
+    currency?: string;
 }
 
 /**
@@ -70,6 +76,7 @@ export function WatchlistQuoteFromJSONTyped(json: any, ignoreDiscriminator: bool
         'name': json['name'],
         'price': json['price'],
         'changePercent': json['changePercent'],
+        'currency': json['currency'] == null ? undefined : json['currency'],
     };
 }
 
@@ -88,5 +95,6 @@ export function WatchlistQuoteToJSONTyped(value?: WatchlistQuote | null, ignoreD
         'name': value['name'],
         'price': value['price'],
         'changePercent': value['changePercent'],
+        'currency': value['currency'],
     };
 }

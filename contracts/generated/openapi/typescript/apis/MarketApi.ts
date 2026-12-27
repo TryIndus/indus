@@ -19,6 +19,11 @@ import {
     ErrorEnvelopeToJSON,
 } from '../models/ErrorEnvelope';
 import {
+    type MarketBars,
+    MarketBarsFromJSON,
+    MarketBarsToJSON,
+} from '../models/MarketBars';
+import {
     type MarketHistory,
     MarketHistoryFromJSON,
     MarketHistoryToJSON,
@@ -29,6 +34,12 @@ import {
     MarketSummaryToJSON,
 } from '../models/MarketSummary';
 
+export interface GetMarketBarsRequest {
+    symbol: string;
+    range?: GetMarketBarsRangeEnum;
+    before?: Date;
+}
+
 export interface GetMarketHistoryRequest {
     symbol: string;
 }
@@ -37,6 +48,67 @@ export interface GetMarketHistoryRequest {
  *
  */
 export class MarketApi extends runtime.BaseAPI {
+
+    /**
+     * Creates request options for getMarketBars without sending the request
+     */
+    async getMarketBarsRequestOpts(requestParameters: GetMarketBarsRequest): Promise<runtime.RequestOpts> {
+        if (requestParameters['symbol'] == null) {
+            throw new runtime.RequiredError(
+                'symbol',
+                'Required parameter "symbol" was null or undefined when calling getMarketBars().'
+            );
+        }
+
+        const queryParameters: any = {};
+
+        if (requestParameters['range'] != null) {
+            queryParameters['range'] = requestParameters['range'];
+        }
+
+        if (requestParameters['before'] != null) {
+            queryParameters['before'] = (requestParameters['before'] as any).toISOString();
+        }
+
+        const headerParameters: runtime.HTTPHeaders = {};
+
+        if (this.configuration && this.configuration.accessToken) {
+            const token = this.configuration.accessToken;
+            const tokenString = await token("bearerAuth", []);
+
+            if (tokenString) {
+                headerParameters["Authorization"] = `Bearer ${tokenString}`;
+            }
+        }
+
+        let urlPath = `/v1/market/bars/{symbol}`;
+        urlPath = urlPath.replace('{symbol}', encodeURIComponent(String(requestParameters['symbol'])));
+
+        return {
+            path: urlPath,
+            method: 'GET',
+            headers: headerParameters,
+            query: queryParameters,
+        };
+    }
+
+    /**
+     * Return price bars for an instrument over a chart range.
+     */
+    async getMarketBarsRaw(requestParameters: GetMarketBarsRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<MarketBars>> {
+        const requestOptions = await this.getMarketBarsRequestOpts(requestParameters);
+        const response = await this.request(requestOptions, initOverrides);
+
+        return new runtime.JSONApiResponse(response, (jsonValue) => MarketBarsFromJSON(jsonValue));
+    }
+
+    /**
+     * Return price bars for an instrument over a chart range.
+     */
+    async getMarketBars(requestParameters: GetMarketBarsRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<MarketBars> {
+        const response = await this.getMarketBarsRaw(requestParameters, initOverrides);
+        return await response.value();
+    }
 
     /**
      * Creates request options for getMarketHistory without sending the request
@@ -137,3 +209,16 @@ export class MarketApi extends runtime.BaseAPI {
     }
 
 }
+
+/**
+ * @export
+ */
+export const GetMarketBarsRangeEnum = {
+    _1d: '1d',
+    _5d: '5d',
+    _1m: '1m',
+    _6m: '6m',
+    _1y: '1y',
+    _5y: '5y'
+} as const;
+export type GetMarketBarsRangeEnum = typeof GetMarketBarsRangeEnum[keyof typeof GetMarketBarsRangeEnum];

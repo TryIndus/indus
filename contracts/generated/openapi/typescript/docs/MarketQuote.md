@@ -9,6 +9,7 @@ Name | Type
 `symbol` | string
 `price` | number
 `changePercent` | number
+`currency` | string
 
 ## Example
 
@@ -20,6 +21,7 @@ const example = {
   "symbol": null,
   "price": null,
   "changePercent": null,
+  "currency": null,
 } satisfies MarketQuote
 
 console.log(example)

@@ -15,10 +15,28 @@ class ModelGateway
       uri: { type: "string" }, as_of: { type: "string", format: "date-time" }
     }
   }.freeze
+  SIGNALS = %w[positive caution negative neutral].freeze
+  FIGURE_STYLE = "Margins, growth, and returns are fractions; always write them as percentages (0.276 is 27.6%). Multiples such as " \
+    "P/E, current ratio, and debt to equity stay as numbers. Write large amounts compactly ($5.02T, $80.1B) with at most " \
+    "two decimals, never print raw field names, and never put sources or timestamps in the text.".freeze
+  METRIC_INSTRUCTIONS = "Return exactly one explanation for every requested metric. For each, write one or two compact plain-language sentences under 420 " \
+    "characters. Say what the supplied value shows, connect it to another supplied metric, and note the main limitation " \
+    "of reading it alone. #{FIGURE_STYLE} Never invent industry averages, peers, trends, causes, or forecasts. Set signal to positive, caution, or negative only when the supplied metrics support it; otherwise use " \
+    "neutral.".freeze
+  CHAT_INSTRUCTIONS = "Answer the question directly in plain text without Markdown, in short paragraphs separated by a blank " \
+    "line. Interpret the supplied figures to answer as far as they allow, including what a multiple or margin implies the " \
+    "company must keep delivering, instead of listing them or declining. Limit caveats to one closing sentence. Never invent " \
+    "peers, industry averages, news, or forecasts. #{FIGURE_STYLE}".freeze
+  REPORT_INSTRUCTIONS = "Write the content as a 500 to 800 word research report in plain text without Markdown. Use these " \
+    "headings, each on its own line with a blank line before it: Overview, Valuation, Profitability, Growth and cash flow, " \
+    "Balance sheet, Risks, What to check next. Leave out a section the evidence cannot support, and say what is missing. " \
+    "#{FIGURE_STYLE} Explain what the figures mean together instead of listing them, and draw risks from " \
+    "the figures themselves. Never invent peers, industry averages, news, or forecasts. The summary is two or three sentences with the main conclusion. List " \
+    "the key factual claims, at most 12, in claims.".freeze
   TASKS = {
-    "metric_explanations" => { prompt_version: "v2", evidence: %w[fundamentals] },
-    "financial_chat" => { prompt_version: "v2", evidence: %w[fundamentals portfolio] },
-    "research_report" => { prompt_version: "v1", evidence: %w[fundamentals portfolio] }
+    "metric_explanations" => { prompt_version: "v5", evidence: %w[fundamentals], instructions: METRIC_INSTRUCTIONS },
+    "financial_chat" => { prompt_version: "v3", evidence: %w[fundamentals portfolio], instructions: CHAT_INSTRUCTIONS },
+    "research_report" => { prompt_version: "v3", evidence: %w[fundamentals portfolio], instructions: REPORT_INSTRUCTIONS }
   }.freeze
 
   def self.default
@@ -38,7 +56,7 @@ class ModelGateway
     definition = TASKS.fetch(task) { raise ArgumentError, "unknown model task" }
     prompt = { task: task, prompt_version: definition[:prompt_version], allowed_evidence: definition[:evidence],
       citation_policy: "Citations must exactly match a supplied evidence source; return no other citations.",
-      input: input, evidence: evidence.context }.to_json
+      instructions: definition[:instructions], input: input, evidence: evidence.context }.compact.to_json
     result = generate(prompt: prompt, purpose: task, response_schema: response_schema(task, input, evidence))
     payload = JSON.parse(result.text)
     validate_payload!(task, payload, input, evidence.citations)
@@ -58,7 +76,8 @@ class ModelGateway
       explanations = payload["explanations"]
       payload.keys == [ "explanations" ] && explanations.is_a?(Array) && explanations.length == input.fetch(:metrics).length &&
         explanations.all? do |item|
-          item.is_a?(Hash) && item.keys.sort == %w[explanation metric sources] &&
+          item.is_a?(Hash) && (item.keys - [ "signal" ]).sort == %w[explanation metric sources] &&
+            item.fetch("signal", "neutral").in?(SIGNALS) &&
             item["metric"].in?(input.fetch(:metrics)) && item["explanation"].to_s.length.between?(1, 5_000) &&
             valid_sources?(item["sources"], citations, required: citations.any?)
         end && explanations.pluck("metric").sort == input.fetch(:metrics).sort
@@ -115,20 +134,32 @@ class ModelGateway
     false
   end
 
+  # Gemini rejects a schema whose nested length limits multiply into too many states, so the schema carries only the
+  # structure and allowlists. validate_payload! enforces lengths and counts.
   def response_schema(task, input, evidence)
-    sources = { type: "array", minItems: evidence.citations.any? ? 1 : 0,
-      maxItems: evidence.citations.any? ? 20 : 0, items: source_schema(evidence.citations) }
+    sources = { type: "array", items: source_schema(evidence.citations) }
+    sources[evidence.citations.any? ? :minItems : :maxItems] = evidence.citations.any? ? 1 : 0
     case task
     when "metric_explanations"
-      { type: "object", required: [ "explanations" ], properties: { explanations: { type: "array",
-        minItems: input.fetch(:metrics).length, maxItems: input.fetch(:metrics).length, items: { type: "object",
-          required: %w[metric explanation sources], properties: { metric: { type: "string", enum: input.fetch(:metrics) },
-            explanation: { type: "string", minLength: 1, maxLength: 5_000 }, sources: sources } } } } }
+      { type: "object", required: [ "explanations" ], properties: { explanations: { type: "array", items: { type: "object",
+          required: %w[metric explanation signal sources], properties: { metric: { type: "string", enum: input.fetch(:metrics) },
+            explanation: { type: "string" },
+            signal: { type: "string", enum: SIGNALS }, sources: sources } } } } }
     when "financial_chat"
       { type: "object", required: %w[message sources], properties: {
         message: { type: "object", required: %w[role content], properties: {
-          role: { type: "string", enum: [ "assistant" ] }, content: { type: "string", minLength: 1, maxLength: 10_000 } } },
+          role: { type: "string", enum: [ "assistant" ] }, content: { type: "string" } } },
         sources: sources } }
+    when "research_report"
+      allowed = input.fetch(:evidence)
+      { type: "object", required: %w[summary content claims], properties: {
+        summary: { type: "string" }, content: { type: "string" },
+        claims: { type: "array", minItems: 1, items: { type: "object", required: %w[text sources as_of],
+          properties: { text: { type: "string" },
+            sources: { type: "array", minItems: 1,
+              items: { type: "string", enum: allowed.map { |source| source.fetch("source_id") }.uniq } },
+            as_of: { type: "string", format: "date-time",
+              enum: allowed.map { |source| source.fetch("as_of") }.uniq } } } } } }
     end
   end
 

@@ -122,7 +122,8 @@ function parseBlock(block: string): SseMessage | null {
 function midpoint(bid: unknown, ask: unknown): number {
   const bidNumber = Number(bid)
   const askNumber = Number(ask)
-  return (bidNumber + askNumber) / 2
+  // A side with no offers is sent as 0, and averaging it in would halve the price.
+  return bidNumber > 0 && askNumber > 0 ? (bidNumber + askNumber) / 2 : NaN
 }
 
 function normalizeSymbol(value: string): string {

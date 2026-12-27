@@ -4,7 +4,7 @@ The platform API is the Rails boundary for the Indus application.
 
 ## Runtime
 
-- Ruby 3.4.10 and Rails 8.1.3.1
+- Ruby 3.4.13 and Rails 8.1.4.1
 - PostgreSQL for durable state
 - Sidekiq and Redis for asynchronous work
 - Amazon Cognito access-token verification and verified profile lookup

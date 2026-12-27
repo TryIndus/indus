@@ -10,6 +10,7 @@ Name | Type
 `name` | string
 `price` | number
 `changePercent` | number
+`currency` | string
 
 ## Example
 
@@ -22,6 +23,7 @@ const example = {
   "name": null,
   "price": null,
   "changePercent": null,
+  "currency": null,
 } satisfies WatchlistQuote
 
 console.log(example)

@@ -220,7 +220,7 @@ export function LandingPage() {
 								asChild
 								className="h-12 rounded-full px-7 text-sm"
 							>
-								<Link href="/auth">
+								<Link href="/auth?redirect=%2Fcompany%2FAAPL">
 									Explore an example
 									<ChevronRight className="size-4" />
 								</Link>
@@ -323,7 +323,12 @@ export function LandingPage() {
 						<span className="font-semibold">Indus</span>
 					</div>
 					<p>Market data, company fundamentals, and AI analysis in one workspace.</p>
-					<p className="font-mono text-xs">© {new Date().getFullYear()} Indus</p>
+					<div className="flex items-center gap-5">
+						<Link href="/privacy" className="transition-colors hover:text-foreground">
+							Privacy policy
+						</Link>
+						<p className="font-mono text-xs">© {new Date().getFullYear()} Indus</p>
+					</div>
 				</div>
 			</footer>
 			<BackToTopButton />

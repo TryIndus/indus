@@ -8,6 +8,7 @@ require File.expand_path("../config/environment", __dir__)
 abort("The Rails environment is running in production mode!") if Rails.env.production?
 require "rspec/rails"
 require "spec_helper"
+require_relative "support/memory_redis"
 
 begin
   ActiveRecord::Migration.maintain_test_schema!
@@ -26,5 +27,6 @@ RSpec.configure do |config|
     end
     tables = connection.tables - %w[ar_internal_metadata schema_migrations]
     connection.execute("TRUNCATE TABLE #{tables.map { |table| connection.quote_table_name(table) }.join(', ')} RESTART IDENTITY CASCADE")
+    allow(InsightCache).to receive(:default).and_return(InsightCache.new(redis: MemoryRedis.new))
   end
 end

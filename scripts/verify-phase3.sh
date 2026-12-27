@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-rails_image=indus-rails-toolchain:8.1.3.1
+rails_image=indus-rails-toolchain:8.1.4.1
 compose=(docker compose -f compose.yaml -f compose.workflows.yaml --profile application --profile distributed)
 smoke_topic="phase3-verification-${PPID}"
 smoke_object="verification/${PPID}.txt"

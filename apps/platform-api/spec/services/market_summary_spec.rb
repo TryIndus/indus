@@ -18,6 +18,22 @@ RSpec.describe MarketSummary do
     expect(provider).to have_received(:fetch_many).once
   end
 
+  it "reports the quote currency only when it is a valid code" do
+    provider = instance_double(FundamentalsProvider)
+    allow(provider).to receive(:fetch_many) do |symbols:, **|
+      symbols.to_h do |symbol|
+        [ symbol, FundamentalsSnapshot.new(symbol: symbol, as_of: Time.current, metrics: { "regularMarketPrice" => 1,
+          "regularMarketChangePercent" => 0, "currency" => symbol == "SHOP.TO" ? "CAD" : "GBp" },
+          source_reference: "fixture:#{symbol}") ]
+      end
+    end
+
+    watchlist = described_class.new(watchlist: %w[SHOP.TO VOD.L], provider: provider).call.fetch(:watchlist)
+
+    expect(watchlist.first).to include(currency: "CAD")
+    expect(watchlist.last).not_to have_key(:currency)
+  end
+
   it "surfaces provider outages instead of returning a successful empty snapshot" do
     provider = instance_double(FundamentalsProvider)
     allow(provider).to receive(:fetch_many).and_raise(FundamentalsProvider::Error)

@@ -8,6 +8,7 @@ Name | Type
 ------------ | -------------
 `metric` | string
 `explanation` | string
+`signal` | string
 `sources` | [Array&lt;SourceCitation&gt;](SourceCitation.md)
 
 ## Example
@@ -19,6 +20,7 @@ import type { MetricExplanation } from ''
 const example = {
   "metric": null,
   "explanation": null,
+  "signal": null,
   "sources": null,
 } satisfies MetricExplanation
 

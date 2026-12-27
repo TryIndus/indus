@@ -23,7 +23,7 @@ docker run --rm \
 docker run --rm \
   --user "$(id -u):$(id -g)" \
   --volume "$contracts_dir/generated:/generated" \
-  ruby:3.4.10-slim ruby -e '
+  ruby:3.4.13-slim ruby -e '
     Dir.glob("/generated/**/*", File::FNM_DOTMATCH).each do |path|
       next unless File.file?(path)
       content = File.binread(path)

@@ -5,4 +5,4 @@ export function PageHeader({ eyebrow, title, children }: { eyebrow: string; titl
 }
 export function LoadingState({ label = 'Loading data' }: { label?: string }) { return <div role="status" className="card animate-pulse muted">{label}…</div> }
 export function ErrorState({ retry }: { retry: () => void }) { return <div role="alert" className="card"><h2 className="font-semibold">Data is temporarily unavailable</h2><p className="muted mt-2 text-sm">Your account is safe. Try the request again.</p><button onClick={retry} className="mt-4 rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground">Retry</button></div> }
-export function EmptyState({ title, detail }: { title: string; detail: string }) { return <div className="card text-center"><h2 className="font-semibold">{title}</h2><p className="muted mt-2 text-sm">{detail}</p></div> }
+export function EmptyState({ title, detail, children }: { title: string; detail: string; children?: ReactNode }) { return <div className="card text-center"><h2 className="font-semibold">{title}</h2><p className="muted mt-2 text-sm">{detail}</p>{children}</div> }

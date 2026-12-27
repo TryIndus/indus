@@ -53,12 +53,14 @@ class MarketSummary
       next unless valid_number?(price, minimum: 0) && valid_number?(change, minimum: -100, maximum: 100_000)
 
       item = { symbol: symbol, price: price, changePercent: change }
+      currency = metrics["currency"].to_s
+      item[:currency] = currency if currency.match?(/\A[A-Z]{3}\z/)
       item[:name] = (metrics["shortName"].presence || symbol).to_s[0, 200] if include_name
       item
     end
   end
 
-  def cache_key(symbol) = "market-summary:v1:#{symbol}"
+  def cache_key(symbol) = "market-summary:v2:#{symbol}"
 
   def valid_number?(value, minimum:, maximum: Float::INFINITY)
     value.is_a?(Numeric) && value.finite? && value.between?(minimum, maximum)

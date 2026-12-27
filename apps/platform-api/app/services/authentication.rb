@@ -123,7 +123,9 @@ module Authentication
       end
       raise FetchError, "user-info endpoint rejected the token" unless response.is_a?(Net::HTTPSuccess)
 
-      JSON.parse(response.body)
+      # Cognito's user-info endpoint returns email_verified as a string.
+      profile = JSON.parse(response.body)
+      profile.merge("email_verified" => profile["email_verified"].to_s == "true")
     rescue JSON::ParserError, SocketError, SystemCallError, Timeout::Error, URI::InvalidURIError => error
       raise FetchError, "user-info fetch failed: #{error.class}"
     end

@@ -32,6 +32,8 @@ docs/InstrumentSearchResult.md
 docs/InstrumentType.md
 docs/InstrumentsApi.md
 docs/MarketApi.md
+docs/MarketBar.md
+docs/MarketBars.md
 docs/MarketHistory.md
 docs/MarketHistoryPointsInner.md
 docs/MarketQuote.md
@@ -79,6 +81,8 @@ models/Health.ts
 models/InstrumentSearchPage.ts
 models/InstrumentSearchResult.ts
 models/InstrumentType.ts
+models/MarketBar.ts
+models/MarketBars.ts
 models/MarketHistory.ts
 models/MarketHistoryPointsInner.ts
 models/MarketQuote.ts

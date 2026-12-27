@@ -3,6 +3,7 @@ class AiUsageLimiter
   MAX_CONFLICT_ATTEMPTS = 2
   LIMITS = {
     "explanation" => { "hour" => 20, "day" => 100 },
+    "explanation_shared" => { "hour" => 300, "day" => 1_000 },
     "chat" => { "hour" => 30, "day" => 150 },
     "report" => { "hour" => 5, "day" => 20 }
   }.freeze

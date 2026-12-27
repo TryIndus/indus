@@ -427,6 +427,45 @@ paths:
           $ref: "#/components/responses/TooManyRequests"
         "502":
           $ref: "#/components/responses/BadGateway"
+  /v1/market/bars/{symbol}:
+    get:
+      tags: [Market]
+      operationId: getMarketBars
+      summary: Return price bars for an instrument over a chart range.
+      parameters:
+        - $ref: "#/components/parameters/SymbolPath"
+        - name: range
+          in: query
+          required: false
+          description: Chart range. Shorter ranges return finer bars, from one minute for 1d to one week for 5y.
+          schema:
+            type: string
+            enum: [1d, 5d, 1m, 6m, 1y, 5y]
+            default: 1d
+        - name: before
+          in: query
+          required: false
+          description: Return the page of bars that precedes this time. Responds with 404 when no older bars exist.
+          schema:
+            type: string
+            format: date-time
+      responses:
+        "200":
+          description: A bounded page of price bars, oldest first.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MarketBars"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
   /v1/instruments/search:
     get:
       tags: [Instruments]
@@ -1091,6 +1130,53 @@ components:
               close:
                 type: number
                 minimum: 0
+    MarketBars:
+      type: object
+      additionalProperties: false
+      required: [symbol, currency, timezone, range, bars]
+      properties:
+        symbol:
+          $ref: "#/components/schemas/Symbol"
+        currency:
+          $ref: "#/components/schemas/CurrencyCode"
+        timezone:
+          type: string
+          description: IANA time zone of the exchange.
+          minLength: 1
+          maxLength: 64
+        range:
+          type: string
+          enum: [1d, 5d, 1m, 6m, 1y, 5y]
+        bars:
+          type: array
+          minItems: 1
+          maxItems: 2000
+          items:
+            $ref: "#/components/schemas/MarketBar"
+    MarketBar:
+      type: object
+      additionalProperties: false
+      required: [timestamp, open, high, low, close, volume]
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        open:
+          type: number
+          minimum: 0
+        high:
+          type: number
+          minimum: 0
+        low:
+          type: number
+          minimum: 0
+        close:
+          type: number
+          minimum: 0
+        volume:
+          type: integer
+          format: int64
+          minimum: 0
     MarketQuote:
       type: object
       additionalProperties: false
@@ -1105,6 +1191,8 @@ components:
           type: number
           minimum: -100
           maximum: 100000
+        currency:
+          $ref: "#/components/schemas/CurrencyCode"
     WatchlistQuote:
       type: object
       additionalProperties: false
@@ -1123,6 +1211,8 @@ components:
           type: number
           minimum: -100
           maximum: 100000
+        currency:
+          $ref: "#/components/schemas/CurrencyCode"
     PositiveDecimal:
       type: string
       pattern: "^(?=.{1,29}$)(?=.*[1-9])(?:0|[1-9][0-9]{0,17})(?:\\.[0-9]{1,10})?$"
@@ -1274,6 +1364,10 @@ components:
           type: string
           minLength: 1
           maxLength: 5000
+        signal:
+          type: string
+          description: How the supplied metrics read overall for this value.
+          enum: [positive, caution, negative, neutral]
         sources:
           type: array
           maxItems: 20

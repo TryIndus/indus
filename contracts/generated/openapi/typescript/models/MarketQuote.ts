@@ -37,6 +37,12 @@ export interface MarketQuote {
      * @memberof MarketQuote
      */
     changePercent: number;
+    /**
+     *
+     * @type {string}
+     * @memberof MarketQuote
+     */
+    currency?: string;
 }
 
 /**
@@ -62,6 +68,7 @@ export function MarketQuoteFromJSONTyped(json: any, ignoreDiscriminator: boolean
         'symbol': json['symbol'],
         'price': json['price'],
         'changePercent': json['changePercent'],
+        'currency': json['currency'] == null ? undefined : json['currency'],
     };
 }
 
@@ -79,5 +86,6 @@ export function MarketQuoteToJSONTyped(value?: MarketQuote | null, ignoreDiscrim
         'symbol': value['symbol'],
         'price': value['price'],
         'changePercent': value['changePercent'],
+        'currency': value['currency'],
     };
 }

@@ -68,7 +68,8 @@ Kafka or ElastiCache IAM settings here. To rotate secrets, update Secrets
 Manager and restart the optimized systemd service; startup refreshes the
 root-owned files under `/run/indus-optimized`.
 
-The Cognito pool has its own users and issuer; MFA is off. Before enabling
+The Cognito pool has its own users and issuer; MFA is off. Its web client accepts
+sign-in only from `public_domain_name`. Before enabling
 `enable_branded_cognito_email`, confirm SES production sending access in the
 region and set `branded_email_zone_id` to the existing `tryindus.ca` zone.
 Terraform creates the SES identity and DKIM records there. Keep the flag off
@@ -78,7 +79,8 @@ until delivery prerequisites are met; the default Cognito sender remains availab
 
 1. Set public GitHub variables `OPTIMIZED_WEB_ORIGIN`,
    `OPTIMIZED_COGNITO_AUTHORITY`, and `OPTIMIZED_COGNITO_CLIENT_ID` from the
-   optimized outputs. Set the instance ID, release-role ARN, and runtime secret
+   optimized outputs. `OPTIMIZED_COGNITO_HOSTED_UI` is optional and shows
+   [Google sign-in](../../docs/runbooks/google-sign-in.md). Set the instance ID, release-role ARN, and runtime secret
    ARNs in the deployment environment. See the
    [release workflow](../../.github/workflows/optimized-application.yml) for names.
 2. Dispatch `optimized-application` with `publish`. It scans and pushes images,
@@ -86,8 +88,12 @@ until delivery prerequisites are met; the default Cognito sender remains availab
    Review and merge that manifest.
 3. Dispatch `deploy` from `main`. The host fetches its secrets, pulls pinned
    images, runs the Rails migration job, and starts the application.
-4. Verify health. The installer checks that `web-proxy` is running; this alone
-   does not establish application readiness.
+4. Read the result. The installer stops before restarting anything if
+   `MARKET_JWT_AUDIENCE` differs from `COGNITO_CLIENT_ID`, and restores the
+   previous release unless every service keeps running. The workflow then checks
+   the public site with `scripts/optimized/smoke-test.mjs`: the page shell and
+   its assets, API readiness, anonymous access, and Google sign-in. A failure
+   there does not roll the release back.
 
 Check Rails `/readyz`, Rust `/health/ready`, an authenticated `/api/v1/...`
 request, and authenticated SSE for `AAPL` and slash-delimited crypto such as
@@ -97,6 +103,22 @@ routes `/api` to Rails, and routes `/stream` to Rust without SSE buffering.
 The web image rebuilds Caddy with a pinned Go toolchain and
 [locked modules](images/web/caddy/go.mod) to patch dependencies in the upstream
 binary. Proxy routing tests and the runtime vulnerability scan run before merge.
+
+## Report queue and workers
+
+Reports run in Sidekiq, which reads its queue from Valkey.
+
+- **Valkey access:** Valkey has no password, so `protected-mode` must stay off
+  in `runtime/valkey.conf`. With it on, Valkey refuses every other container
+  (`DENIED Redis is running in protected mode`) and no report can start. Valkey
+  is reachable only on the internal Compose network. Never publish its port.
+  `optimized-verify` checks access from another container.
+- **Research worker:** it needs Temporal, which this profile does not run, so it
+  is excluded unless `COMPOSE_PROFILES=temporal` is set. The systemd stop
+  command includes that profile, so a restart removes a worker left by an
+  earlier release.
+
+If reports stay queued, check the Sidekiq logs for Valkey connection errors.
 
 ## DNS and www
 
