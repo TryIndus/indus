@@ -13,6 +13,8 @@ use crate::{
     streaming::StreamHub,
 };
 
+const JOURNAL_PAGE: usize = 1000;
+
 pub struct PostgresPublisher {
     store: Arc<PostgresStore>,
     metrics: Metrics,
@@ -22,17 +24,38 @@ impl PostgresPublisher {
     pub fn new(store: Arc<PostgresStore>, metrics: Metrics) -> Self {
         Self { store, metrics }
     }
+
+    fn count(&self, outcome: PersistOutcome) {
+        match outcome {
+            PersistOutcome::Stored => self.metrics.persisted.inc(),
+            PersistOutcome::Duplicate => self.metrics.duplicates.inc(),
+            PersistOutcome::Rejected => self.metrics.rejected.inc(),
+        }
+    }
 }
 
 #[async_trait]
 impl EventPublisher for PostgresPublisher {
     async fn publish(&self, events: &[NormalizedEvent]) -> Result<(), KafkaError> {
-        for event in events {
-            match self.store.persist_direct(event).await? {
-                PersistOutcome::Stored => self.metrics.persisted.inc(),
-                PersistOutcome::Duplicate => self.metrics.duplicates.inc(),
-                PersistOutcome::Rejected => self.metrics.rejected.inc(),
+        match self.store.persist_direct_batch(events).await {
+            Ok(outcomes) => {
+                for outcome in outcomes {
+                    self.count(outcome);
+                }
+                return Ok(());
             }
+            // The database was not reached or did not answer, so the caller retries the batch.
+            Err(StoreError::Database(error)) if error.as_database_error().is_none() => {
+                return Err(StoreError::Database(error).into());
+            }
+            // One invalid event fails the whole batch. Persisting individually keeps the valid
+            // events ahead of it and reports the event that is at fault.
+            Err(error) => {
+                warn!(%error, count = events.len(), "batch was refused; persisting events individually");
+            }
+        }
+        for event in events {
+            self.count(self.store.persist_direct(event).await?);
         }
         Ok(())
     }
@@ -55,13 +78,17 @@ pub async fn run_journal_fanout(
                 if changed.is_err() || *shutdown.borrow() { return Ok(()); }
             }
             _ = polling.tick() => {
-                let rows = match store.journal_after(cursor, 1000).await {
+                let rows = match store.journal_after(cursor, JOURNAL_PAGE as i64).await {
                     Ok(rows) => rows,
                     Err(error) => {
                         health.set_kafka_ready(false);
                         return Err(error);
                     }
                 };
+                if rows.len() == JOURNAL_PAGE {
+                    // More rows are probably waiting, so read on instead of falling behind.
+                    polling.reset_immediately();
+                }
                 for (sequence, topic, payload) in rows {
                     match NormalizedEvent::decode(&topic, &payload).and_then(|event| event.live_event()) {
                         Ok(event) => hub.publish(event),

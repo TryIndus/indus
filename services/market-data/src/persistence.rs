@@ -1,10 +1,13 @@
+use std::collections::HashSet;
+
 use async_trait::async_trait;
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use chrono::{DateTime, Utc};
+use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
-    event::{AssetClass, EventError, NormalizedEvent, timestamp},
+    event::{AssetClass, EventError, MarketBarEvent, MarketQuoteEvent, NormalizedEvent, timestamp},
     kafka::KafkaRecord,
 };
 
@@ -31,6 +34,9 @@ pub enum StoreError {
     #[error("event ID is invalid")]
     EventId,
 }
+
+const JOURNAL_LOCK: &str =
+    "SELECT pg_advisory_xact_lock(hashtext('market_data.direct_event_journal'))";
 
 #[async_trait]
 pub trait EventStore: Send + Sync {
@@ -87,6 +93,69 @@ impl PostgresStore {
             .await
     }
 
+    /// Persists a batch in one transaction, returning one outcome per event in input order.
+    /// Either every new event in the batch is stored or none is.
+    pub async fn persist_direct_batch(
+        &self,
+        events: &[NormalizedEvent],
+    ) -> Result<Vec<PersistOutcome>, StoreError> {
+        let mut ids = Vec::with_capacity(events.len());
+        let mut topics = Vec::with_capacity(events.len());
+        let mut occurred = Vec::with_capacity(events.len());
+        let mut payloads = Vec::with_capacity(events.len());
+        let mut validated = Vec::with_capacity(events.len());
+        for event in events {
+            let payload = event.encode();
+            let event = NormalizedEvent::decode(event.topic(), &payload)?;
+            let (event_id, occurred_at) = identity(&event)?;
+            ids.push(event_id);
+            topics.push(event.topic());
+            occurred.push(occurred_at);
+            payloads.push(payload);
+            validated.push(event);
+        }
+
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query(JOURNAL_LOCK).execute(&mut *transaction).await?;
+        let mut inserted = sqlx::query_scalar::<_, Uuid>(
+            "INSERT INTO market_data.consumed_events (event_id, topic, occurred_at) \
+             SELECT * FROM UNNEST($1::uuid[], $2::text[], $3::timestamptz[]) \
+             ON CONFLICT (event_id) DO NOTHING RETURNING event_id",
+        )
+        .bind(&ids)
+        .bind(&topics)
+        .bind(&occurred)
+        .fetch_all(&mut *transaction)
+        .await?
+        .into_iter()
+        .collect::<HashSet<_>>();
+
+        let mut outcomes = Vec::with_capacity(events.len());
+        let mut bars = BarRows::default();
+        let mut quotes = QuoteRows::default();
+        let mut journal = JournalRows::default();
+        for (index, event) in validated.into_iter().enumerate() {
+            // Removing the ID makes a repeat within the batch a duplicate of its first occurrence.
+            if !inserted.remove(&ids[index]) {
+                outcomes.push(PersistOutcome::Duplicate);
+                continue;
+            }
+            match event {
+                NormalizedEvent::Bar(event) => bars.push(ids[index], occurred[index], event)?,
+                NormalizedEvent::Quote(event) => quotes.push(ids[index], occurred[index], event)?,
+            }
+            journal.event_id.push(ids[index]);
+            journal.topic.push(topics[index]);
+            journal.payload.push(std::mem::take(&mut payloads[index]));
+            outcomes.push(PersistOutcome::Stored);
+        }
+        bars.insert(&mut transaction).await?;
+        quotes.insert(&mut transaction).await?;
+        journal.insert(&mut transaction).await?;
+        transaction.commit().await?;
+        Ok(outcomes)
+    }
+
     pub async fn journal_start(&self, replay_capacity: usize) -> Result<i64, StoreError> {
         Ok(sqlx::query_scalar::<_, i64>(
             "SELECT COALESCE((SELECT sequence FROM market_data.direct_event_journal ORDER BY sequence DESC OFFSET $1 LIMIT 1), 0)",
@@ -129,15 +198,7 @@ impl PostgresStore {
         position: Option<(i32, i64)>,
         journal: bool,
     ) -> Result<PersistOutcome, StoreError> {
-        let envelope = event.envelope()?;
-        let event_id = match Uuid::parse_str(&envelope.event_id) {
-            Ok(event_id) => event_id,
-            Err(_) => return Err(StoreError::EventId),
-        };
-        let occurred_at = match timestamp(envelope.occurred_at.as_ref(), "occurred_at") {
-            Ok(occurred_at) => occurred_at,
-            Err(error) => return Err(StoreError::Event(error)),
-        };
+        let (event_id, occurred_at) = identity(&event)?;
         let market_timestamp = match &event {
             NormalizedEvent::Bar(event) => timestamp(event.window_start.as_ref(), "window_start")
                 .and_then(|_| timestamp(event.window_end.as_ref(), "window_end")),
@@ -149,11 +210,7 @@ impl PostgresStore {
         let encoded = journal.then(|| event.encode());
         let mut transaction = self.pool.begin().await?;
         if journal {
-            sqlx::query(
-                "SELECT pg_advisory_xact_lock(hashtext('market_data.direct_event_journal'))",
-            )
-            .execute(&mut *transaction)
-            .await?;
+            sqlx::query(JOURNAL_LOCK).execute(&mut *transaction).await?;
         }
         let inserted = sqlx::query(
             "INSERT INTO market_data.consumed_events \
@@ -282,5 +339,209 @@ fn asset_name(value: i32) -> &'static str {
         AssetClass::Equity => "equity",
         AssetClass::Crypto => "crypto",
         AssetClass::Unspecified => "unspecified",
+    }
+}
+
+fn identity(event: &NormalizedEvent) -> Result<(Uuid, DateTime<Utc>), StoreError> {
+    let envelope = event.envelope()?;
+    let event_id = Uuid::parse_str(&envelope.event_id).map_err(|_| StoreError::EventId)?;
+    let occurred_at = timestamp(envelope.occurred_at.as_ref(), "occurred_at")?;
+    Ok((event_id, occurred_at))
+}
+
+fn bigint(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+#[derive(Default)]
+struct BarRows {
+    event_id: Vec<Uuid>,
+    symbol: Vec<String>,
+    asset_class: Vec<&'static str>,
+    interval: Vec<String>,
+    window_start: Vec<DateTime<Utc>>,
+    window_end: Vec<DateTime<Utc>>,
+    open: Vec<String>,
+    high: Vec<String>,
+    low: Vec<String>,
+    close: Vec<String>,
+    volume: Vec<String>,
+    trade_count: Vec<i64>,
+    volume_weighted_price: Vec<String>,
+    provider_sequence: Vec<i64>,
+    occurred_at: Vec<DateTime<Utc>>,
+}
+
+impl BarRows {
+    fn push(
+        &mut self,
+        event_id: Uuid,
+        occurred_at: DateTime<Utc>,
+        event: MarketBarEvent,
+    ) -> Result<(), StoreError> {
+        self.window_start
+            .push(timestamp(event.window_start.as_ref(), "window_start")?);
+        self.window_end
+            .push(timestamp(event.window_end.as_ref(), "window_end")?);
+        self.event_id.push(event_id);
+        self.symbol.push(event.symbol);
+        self.asset_class.push(asset_name(event.asset_class));
+        self.interval.push(event.interval);
+        self.open.push(event.open);
+        self.high.push(event.high);
+        self.low.push(event.low);
+        self.close.push(event.close);
+        self.volume.push(event.volume);
+        self.trade_count.push(bigint(event.trade_count));
+        self.volume_weighted_price.push(event.volume_weighted_price);
+        self.provider_sequence.push(bigint(event.provider_sequence));
+        self.occurred_at.push(occurred_at);
+        Ok(())
+    }
+
+    async fn insert(self, transaction: &mut Transaction<'_, Postgres>) -> Result<(), StoreError> {
+        if self.event_id.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "INSERT INTO market_data.bars \
+             (event_id, symbol, asset_class, interval_name, window_start, window_end, \
+              open_price, high_price, low_price, close_price, volume, trade_count, \
+              volume_weighted_price, provider_sequence, occurred_at) \
+             SELECT event_id, symbol, asset_class, interval_name, window_start, window_end, \
+                    open::numeric, high::numeric, low::numeric, close::numeric, volume::numeric, \
+                    trade_count, NULLIF(vwap, '')::numeric, provider_sequence, occurred_at \
+             FROM UNNEST($1::uuid[], $2::text[], $3::text[], $4::text[], $5::timestamptz[], \
+                         $6::timestamptz[], $7::text[], $8::text[], $9::text[], $10::text[], \
+                         $11::text[], $12::bigint[], $13::text[], $14::bigint[], $15::timestamptz[]) \
+               AS batch(event_id, symbol, asset_class, interval_name, window_start, window_end, \
+                        open, high, low, close, volume, trade_count, vwap, provider_sequence, \
+                        occurred_at)",
+        )
+        .bind(self.event_id)
+        .bind(self.symbol)
+        .bind(self.asset_class)
+        .bind(self.interval)
+        .bind(self.window_start)
+        .bind(self.window_end)
+        .bind(self.open)
+        .bind(self.high)
+        .bind(self.low)
+        .bind(self.close)
+        .bind(self.volume)
+        .bind(self.trade_count)
+        .bind(self.volume_weighted_price)
+        .bind(self.provider_sequence)
+        .bind(self.occurred_at)
+        .execute(&mut **transaction)
+        .await?;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct QuoteRows {
+    event_id: Vec<Uuid>,
+    symbol: Vec<String>,
+    asset_class: Vec<&'static str>,
+    observed_at: Vec<DateTime<Utc>>,
+    bid_price: Vec<String>,
+    ask_price: Vec<String>,
+    bid_size: Vec<String>,
+    ask_size: Vec<String>,
+    /// One JSON array per row, because UNNEST flattens nested PostgreSQL arrays.
+    conditions: Vec<String>,
+    tape: Vec<String>,
+    provider_sequence: Vec<i64>,
+    occurred_at: Vec<DateTime<Utc>>,
+}
+
+impl QuoteRows {
+    fn push(
+        &mut self,
+        event_id: Uuid,
+        occurred_at: DateTime<Utc>,
+        event: MarketQuoteEvent,
+    ) -> Result<(), StoreError> {
+        self.observed_at
+            .push(timestamp(event.observed_at.as_ref(), "observed_at")?);
+        self.event_id.push(event_id);
+        self.symbol.push(event.symbol);
+        self.asset_class.push(asset_name(event.asset_class));
+        self.bid_price.push(event.bid_price);
+        self.ask_price.push(event.ask_price);
+        self.bid_size.push(event.bid_size);
+        self.ask_size.push(event.ask_size);
+        self.conditions
+            .push(serde_json::json!(event.conditions).to_string());
+        self.tape.push(event.tape);
+        self.provider_sequence.push(bigint(event.provider_sequence));
+        self.occurred_at.push(occurred_at);
+        Ok(())
+    }
+
+    async fn insert(self, transaction: &mut Transaction<'_, Postgres>) -> Result<(), StoreError> {
+        if self.event_id.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "INSERT INTO market_data.quotes \
+             (event_id, symbol, asset_class, observed_at, bid_price, ask_price, bid_size, \
+              ask_size, conditions, tape, provider_sequence, occurred_at) \
+             SELECT event_id, symbol, asset_class, observed_at, bid_price::numeric, \
+                    ask_price::numeric, bid_size::numeric, ask_size::numeric, \
+                    ARRAY(SELECT value FROM jsonb_array_elements_text(conditions::jsonb) \
+                          WITH ORDINALITY AS item(value, ord) ORDER BY ord), \
+                    tape, provider_sequence, occurred_at \
+             FROM UNNEST($1::uuid[], $2::text[], $3::text[], $4::timestamptz[], $5::text[], \
+                         $6::text[], $7::text[], $8::text[], $9::text[], $10::text[], \
+                         $11::bigint[], $12::timestamptz[]) \
+               AS batch(event_id, symbol, asset_class, observed_at, bid_price, ask_price, \
+                        bid_size, ask_size, conditions, tape, provider_sequence, occurred_at)",
+        )
+        .bind(self.event_id)
+        .bind(self.symbol)
+        .bind(self.asset_class)
+        .bind(self.observed_at)
+        .bind(self.bid_price)
+        .bind(self.ask_price)
+        .bind(self.bid_size)
+        .bind(self.ask_size)
+        .bind(self.conditions)
+        .bind(self.tape)
+        .bind(self.provider_sequence)
+        .bind(self.occurred_at)
+        .execute(&mut **transaction)
+        .await?;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct JournalRows {
+    event_id: Vec<Uuid>,
+    topic: Vec<&'static str>,
+    payload: Vec<Vec<u8>>,
+}
+
+impl JournalRows {
+    async fn insert(self, transaction: &mut Transaction<'_, Postgres>) -> Result<(), StoreError> {
+        if self.event_id.is_empty() {
+            return Ok(());
+        }
+        // Ordered, so journal sequences follow the order in which events arrived.
+        sqlx::query(
+            "INSERT INTO market_data.direct_event_journal (event_id, topic, payload) \
+             SELECT event_id, topic, payload \
+             FROM UNNEST($1::uuid[], $2::text[], $3::bytea[]) \
+               WITH ORDINALITY AS batch(event_id, topic, payload, ord) \
+             ORDER BY ord",
+        )
+        .bind(self.event_id)
+        .bind(self.topic)
+        .bind(self.payload)
+        .execute(&mut **transaction)
+        .await?;
+        Ok(())
     }
 }
