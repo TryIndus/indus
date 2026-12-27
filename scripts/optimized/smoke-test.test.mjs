@@ -5,10 +5,11 @@ import { smoke } from './smoke-test.mjs';
 const origin = 'https://indus.test';
 const hostedUi = 'https://indus.auth.us-east-1.amazoncognito.com';
 const clientId = 'exampleclient';
+const policy = "default-src 'self'; script-src 'self'; object-src 'none'";
 
 function site(overrides = {}) {
   const pages = {
-    '/dashboard': [200, { 'cache-control': 'no-cache' }, '<link href="/assets/index-a.css"><script src="/assets/index-a.js"></script>'],
+    '/dashboard': [200, { 'cache-control': 'no-cache', 'content-security-policy': policy }, '<link href="/assets/index-a.css"><script src="/assets/index-a.js"></script>'],
     '/assets/index-a.js': [200, { 'content-type': 'text/javascript' }, `"${clientId}";"${hostedUi}"`],
     '/assets/index-a.css': [200, { 'content-type': 'text/css' }, ''],
     '/assets/not-in-this-release.js': [404, {}, ''],
@@ -36,6 +37,7 @@ test('a release without Google sign-in configured skips the Google checks', asyn
 
 for (const [name, overrides, expected] of [
   ['a page shell browsers may keep', { '/dashboard': [200, {}, '<script src="/assets/index-a.js"></script>'] }, /old page shell/],
+  ['a page without a content security policy', { '/dashboard': [200, { 'cache-control': 'no-cache' }, '<script src="/assets/index-a.js"></script>'] }, /not blocked/],
   ['a page shell naming a deleted script', { '/assets/index-a.js': [404, {}, ''] }, /index-a\.js returned 404/],
   ['a deleted script answered with a page', { '/assets/index-a.js': [200, { 'content-type': 'text/html' }, ''] }, /not an asset/],
   ['a missing asset answered with a page', { '/assets/not-in-this-release.js': [200, {}, ''] }, /expected 404/],
