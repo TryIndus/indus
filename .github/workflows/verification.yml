@@ -331,6 +331,14 @@ jobs:
           cargo llvm-cov --locked --lib --tests --all-features --fail-under-lines 70
           cargo build --locked --release
 
+      - name: Verify market data load tools
+        working-directory: scripts/market-data-load
+        run: |
+          shellcheck ./*.sh
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+
   composed-platform:
     name: Composed platform and production images
     runs-on: ubuntu-24.04
