@@ -51,6 +51,10 @@ The default Compose profile starts PostgreSQL and Redis on loopback-only ports w
 
 Kafka, Temporal, and the Rust service run alongside the application profile. Managed AWS services use the same contracts as local adapters.
 
+## Deployment boundary
+
+Application and infrastructure deployment workflows run only from `main` and target only production. The staging Terraform and GitOps configuration stays in the repository and CI validates it, but no workflow deploys it.
+
 ## Rollback
 
 For local recovery, stop the affected Compose profile and remove only disposable data volumes when necessary. Production rollback uses traffic, image, workflow, and forward-only database controls. Never restore a shared database by checking out an older migration.
