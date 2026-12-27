@@ -120,6 +120,8 @@ impl KafkaPublisher {
             .set("enable.idempotence", "true")
             .set("acks", "all")
             .set("max.in.flight.requests.per.connection", "5")
+            // Batches are already formed upstream, so waiting for more records only adds latency.
+            .set("linger.ms", "0")
             .set("message.send.max.retries", "2147483647")
             .set("delivery.timeout.ms", "30000")
             .set("transaction.timeout.ms", "30000")
@@ -134,18 +136,10 @@ impl KafkaPublisher {
             transaction: Mutex::new(()),
         })
     }
-}
 
-#[async_trait]
-impl EventPublisher for KafkaPublisher {
-    async fn publish(&self, events: &[NormalizedEvent]) -> Result<(), KafkaError> {
-        if events.is_empty() {
-            return Ok(());
-        }
-        let _transaction = self.transaction.lock().await;
-        self.producer
-            .begin_transaction()
-            .map_err(|error| KafkaError::Transaction(error.to_string()))?;
+    /// Enqueues the whole batch in order, then waits for the broker to confirm every record.
+    async fn deliver(&self, events: &[NormalizedEvent]) -> Result<(), KafkaError> {
+        let mut deliveries = Vec::with_capacity(events.len());
         for event in events {
             let envelope = event
                 .envelope()
@@ -168,12 +162,38 @@ impl EventPublisher for KafkaPublisher {
                 .key(event.symbol())
                 .payload(&payload)
                 .headers(headers);
-            if let Err((error, _)) = self.producer.send(record, Duration::from_secs(10)).await {
-                let _ = self
-                    .producer
-                    .abort_transaction(Timeout::After(Duration::from_secs(5)));
-                return Err(KafkaError::Delivery(error.to_string()));
-            }
+            // A full local queue fails the batch, which is retried whole, so order is preserved.
+            let delivery = self
+                .producer
+                .send_result(record)
+                .map_err(|(error, _)| KafkaError::Delivery(error.to_string()))?;
+            deliveries.push(delivery);
+        }
+        for delivery in deliveries {
+            delivery
+                .await
+                .map_err(|_| KafkaError::Delivery("delivery report was lost".into()))?
+                .map_err(|(error, _)| KafkaError::Delivery(error.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl EventPublisher for KafkaPublisher {
+    async fn publish(&self, events: &[NormalizedEvent]) -> Result<(), KafkaError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let _transaction = self.transaction.lock().await;
+        self.producer
+            .begin_transaction()
+            .map_err(|error| KafkaError::Transaction(error.to_string()))?;
+        if let Err(error) = self.deliver(events).await {
+            let _ = self
+                .producer
+                .abort_transaction(Timeout::After(Duration::from_secs(5)));
+            return Err(error);
         }
         self.producer
             .commit_transaction(Timeout::After(Duration::from_secs(15)))

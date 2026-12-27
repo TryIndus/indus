@@ -48,6 +48,9 @@ async fn transactional_publish_is_consumed_before_offsets_advance() {
     )
     .unwrap();
     events.reverse();
+    // Enough same-symbol quotes that records in one transaction overlap in flight.
+    let quote = events[0].clone();
+    events.extend(std::iter::repeat_n(quote, 48));
     for (index, event) in events.iter_mut().enumerate() {
         let id = Uuid::new_v5(
             &Uuid::NAMESPACE_OID,
@@ -109,6 +112,24 @@ async fn transactional_publish_is_consumed_before_offsets_advance() {
     .expect("duplicate outcomes were not counted");
     assert!(metrics.persisted.get() >= events.len() as u64);
     assert!(metrics.consume_persist_duration_seconds.get_sample_count() >= 2 * events.len() as u64);
+
+    // Records for one symbol share a partition, where their offsets must follow batch order.
+    let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
+    let mut offsets = Vec::new();
+    for (event, id) in events.iter().zip(&ids) {
+        if matches!(event, NormalizedEvent::Quote(_)) {
+            let offset = sqlx::query_scalar::<_, i64>(
+                "SELECT offset_id FROM market_data.consumed_events WHERE event_id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            offsets.push(offset);
+        }
+    }
+    assert_eq!(offsets.len(), 49);
+    assert!(offsets.is_sorted_by(|first, second| first < second));
     shutdown_tx.send(true).unwrap();
     consumer.await.unwrap().unwrap();
 }
