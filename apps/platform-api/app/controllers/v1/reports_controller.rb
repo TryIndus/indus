@@ -22,10 +22,11 @@ module V1
       if attributes[:focus].present? && (!attributes[:focus].is_a?(String) || !attributes[:focus].length.between?(1, 1_000))
         raise ActionController::BadRequest, "focus must be between 1 and 1000 characters"
       end
-      AiUsageLimiter.new(user: Current.user, operation: "report").consume!
       report = Current.user.reports.new(symbol: attributes[:symbol], portfolio_id: attributes[:portfolio_id],
         title: "#{attributes[:symbol].to_s.upcase} research report")
       authorize report
+      KnownSymbol.verify!(report)
+      AiUsageLimiter.new(user: Current.user, operation: "report").consume!
       Report.transaction do
         report.save!
         event = OutboxEvent.new(id: SecureRandom.uuid, topic: "reports.lifecycle.v1", aggregate_type: "Report", aggregate_id: report.id)
