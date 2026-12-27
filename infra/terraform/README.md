@@ -6,10 +6,8 @@ Terraform has two boundaries:
   encrypted remote state, immutable ECR repositories, and GitHub Actions OIDC
   roles.
 - `environments/production` is the active environment and uses its own state
-  key, VPC, IAM boundary, and copy of the environment module. The checked-in
-  `environments/staging` configuration is dormant reference material; it is
-  not required for merges to `main`. Source control alone does not establish
-  whether staging resources still exist in AWS.
+  key, VPC, IAM boundary, and copy of the environment module. CI validates
+  `environments/staging`, but no workflow deploys it.
 
 Terraform never stores runtime secret values.
 

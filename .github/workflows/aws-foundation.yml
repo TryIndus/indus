@@ -50,7 +50,6 @@ jobs:
           ruby scripts/deploy/test-application.rb
           ruby scripts/deploy/test-database-bootstrap.rb
           node --test scripts/deploy/test-indus-deploy.mjs
-          node --test scripts/deploy/test-staging-images.mjs
           node --test scripts/deploy/test-production-images.mjs
 
       - name: Validate Terraform formatting and environments

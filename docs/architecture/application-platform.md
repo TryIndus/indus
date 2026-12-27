@@ -53,13 +53,7 @@ Kafka, Temporal, and the Rust service run alongside the application profile. Man
 
 ## Deployment boundary
 
-Reviewed changes merge into `main`; application and infrastructure deployment
-workflows on that branch target production only. The staging Terraform, Helm,
-GitOps, and image configuration stays in the repository as a dormant option and
-is validated by CI. It is not a required release gate. Restoring staging as a
-deployed environment requires a separate review of its workflow, identity,
-state, and infrastructure boundaries. The repository does not establish whether
-older staging resources still exist in AWS.
+Application and infrastructure deployment workflows run only from `main` and target only production. The staging Terraform and GitOps configuration stays in the repository and CI validates it, but no workflow deploys it.
 
 ## Rollback
 

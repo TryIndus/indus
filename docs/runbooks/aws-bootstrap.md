@@ -7,8 +7,7 @@ values in GitHub, Terraform variables, plans, state, or Git.
 ## Prerequisites
 
 - An AWS Organization whose management account contains no Indus workloads, and
-  one dedicated member account for shared services and production. Staging
-  remains in source control for possible reactivation.
+  one dedicated member account for shared services and production.
 - Route 53 hosted zones that match the checked-in environment inputs.
 - Terraform, AWS CLI, Helm, and kubectl installed locally.
 - MFA-backed roles that can apply the reviewed shared and environment plans.
@@ -29,8 +28,6 @@ Indus member account. Review the exact plan before applying it:
 Set `terraform_execution_role_arns` to the pre-provisioned production
 execution-role ARN. This grants that role access to its shared state role
 without the operator-only MFA condition.
-The shared module keeps staging access code behind `enable_staging = false`.
-Only set it to `true` as part of a reviewed staging reactivation.
 
 ```bash
 terraform -chdir=infra/terraform/bootstrap/shared init
@@ -142,19 +139,6 @@ explicitly removes them or waits for retention expiry.
 
 Merge reviewed feature pull requests into `main` before production deployment.
 
-## Dormant staging configuration
+## Staging configuration
 
-The repository retains `infra/terraform/environments/staging`, its GitOps
-values, and image-publishing tooling as a dormant configuration. CI still
-validates these files, but deployment workflows on `main` accept only
-production. Staging is not required before merging to `main`.
-
-Do not infer the live AWS or GitHub state from this repository. Before treating
-staging as retired, inspect its Terraform state and AWS resources, the GitHub
-`staging` branch and Environment, and any credentials or OIDC trust that could
-still allow deployment. Retiring live resources or access requires a separate
-reviewed operation; merging this change does not remove them. To reactivate
-staging later, create or update its branch and deployment workflow, the required
-IAM and OIDC boundaries (`enable_staging = true` in shared Terraform), private
-configuration, and GitOps bootstrap; review a new Terraform plan and validate
-the resulting deployment.
+`infra/terraform/environments/staging` and the staging GitOps values are validated by CI but have no deployment workflow. Shared Terraform grants staging no state access or GitHub trust unless `enable_staging` is `true`.

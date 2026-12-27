@@ -8,9 +8,8 @@ are never stored here.
 Argo CD owns add-ons, admission policies, and application workloads. The active
 production cluster watches `main`; `./bin/indus deploy app production` publishes
 immutable images and opens a digest-only pull request against that deployment
-branch. Argo CD reconciles the exact merged digest. The checked-in staging
-values are dormant reference material; inspect AWS and any older staging
-branch before assuming its cluster or deployment path has been retired.
+branch. Argo CD reconciles the exact merged digest. CI validates the
+staging values, but no workflow deploys them.
 
 The only imperative bootstrap is the pinned Argo CD installation described in
 `docs/runbooks/aws-bootstrap.md`. After the root application is submitted,
