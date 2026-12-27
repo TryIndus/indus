@@ -34,6 +34,7 @@ struct Config {
     start_rate: u64,
     max_rate: u64,
     step_seconds: u64,
+    confirm_seconds: u64,
     drain_seconds: u64,
     deadline: Instant,
     limits: Limits,
@@ -503,6 +504,7 @@ pub async fn run() -> Result<()> {
         start_rate: env("MDLOAD_START_RATE", 200u64).max(1),
         max_rate: env("MDLOAD_MAX_RATE", 50_000u64),
         step_seconds: env("MDLOAD_STEP_SECONDS", 15u64).max(6),
+        confirm_seconds: env("MDLOAD_CONFIRM_SECONDS", 90u64).max(6),
         drain_seconds: env("MDLOAD_DRAIN_SECONDS", 60),
         deadline: Instant::now() + Duration::from_secs(max_minutes * 60),
         limits: Limits {
@@ -556,6 +558,7 @@ pub async fn run() -> Result<()> {
     let mut first_fail: Option<usize> = None;
     let mut ending = String::new();
     let step_seconds = probe.cfg.step_seconds;
+    let confirm_seconds = probe.cfg.confirm_seconds;
     let outcome: std::result::Result<(), Stop> = async {
         // A failed step is retried once after a drain, so one noisy step cannot end the test.
         async fn attempt(
@@ -617,12 +620,13 @@ pub async fn run() -> Result<()> {
                 _ => first_fail = Some(index),
             }
         }
-        // Confirm the best rate with a hold twice as long, stepping down 10% if it fails.
+        // Confirm the best rate with a hold long enough to span several PostgreSQL checkpoints,
+        // which short steps can miss. Step down 10% until a rate holds.
         let mut confirm_rate = best.map(|b| steps[b].result.rate);
         let mut confirm_tries = 0;
         while let Some(rate) = confirm_rate {
             probe.drain().await?;
-            let step = probe.step("confirm", rate, step_seconds * 2).await?;
+            let step = probe.step("confirm", rate, confirm_seconds).await?;
             let passed = step.result.outcome == Outcome::Pass;
             steps.push(step);
             if passed {
@@ -633,12 +637,12 @@ pub async fn run() -> Result<()> {
             first_fail = Some(steps.len() - 1);
             confirm_tries += 1;
             let lower = nice(rate * 9 / 10);
-            confirm_rate = (confirm_tries < 3 && lower < rate && lower >= probe.cfg.start_rate)
-                .then_some(lower);
+            let retry = confirm_tries < 10 && lower < rate && lower >= probe.cfg.start_rate;
+            confirm_rate = retry.then_some(lower);
             if confirm_rate.is_none() {
                 ending = format!(
                     "no rate held for the {}s confirmation (last tried {}/s)",
-                    step_seconds * 2,
+                    confirm_seconds,
                     group(rate)
                 );
                 best = None;
