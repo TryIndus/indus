@@ -5,25 +5,19 @@ uses the service as a path dependency to calculate exact deterministic event IDs
 The local stack owns its Compose network, database, Redpanda topics and volumes.
 Nothing here authorizes production access.
 
-## Speed test
+## Commands
 
-`scripts/market-data-load/speedtest.sh` ramps the event rate on one running stack
-until the pipeline stops keeping up. It prints the sustained events/s, latency at
-that rate, where it gave out and the likely bottleneck, and a sent-versus-stored
-count. Options include `--transport kafka`, `--generator-only` and `--db-latency-ms`.
-See the runbook's speed-test section for how steps are judged.
+- `build.sh` builds the images.
+- `benchmark.sh` measures sustained throughput several times on a standard CPU layout and
+  reports the median, the range and the conditions.
+- `speedtest.sh` is one such run with live output.
+- `smoke.sh` checks both transports at 50 events/s with exact durable reconciliation, both
+  SSE routes and reconnects with a cursor. It is a correctness check, not a capacity result.
 
-## MVP validation
+See [the runbook](../../docs/runbooks/market-data-load.md) for where to run them, how
+results are judged and how to quote them.
 
-Run `scripts/market-data-load/smoke.sh` after building the local images. It checks
-30-second, two-symbol runs through PostgreSQL and Redpanda, exact durable
-reconciliation, both SSE routes, and reconnects with a cursor. A smoke run is a
-correctness check, not a capacity result. The extended campaign and recovery
-scenarios remain experimental until a full campaign is completed.
-
-See [the runbook](../../docs/runbooks/market-data-load.md) for prerequisites,
-builds, configuration, safety limits and interpretation, and
-[the local report](../../docs/performance/market-data-local-baseline.md) for results.
+## Interfaces
 
 `mdload source` exposes `/stocks`, `/crypto`, `POST /stage`, `GET /status`,
 `POST /stop`, `POST /disconnect`, `POST /speedtest` and `POST /rate` on port 8090. `/stage` accepts a JSON `Plan`:
@@ -39,8 +33,7 @@ require `DATABASE_URL`, and HTTP clients take `MDLOAD_TARGET`.
 `send-times.bin` is little-endian unsigned 64-bit epoch nanoseconds, indexed by
 sequence minus one. Zero means unsent. `frames.jsonl` identifies each connection's
 sent sequences and frame time. `plan.json` fixes regeneration. Never use event
-market timestamps as latency clocks. Raw results under `runs/` and local binaries
-under `.build/` are ignored by Git.
+market timestamps as latency clocks. Raw results under `runs/` are ignored by Git.
 
 `POST /speedtest` starts the speed-test mode with a live rate (initially 0) set by
 `POST /rate {"rate": N}`. It accepts `seed`, `symbols`, `hot`, `bar_percent`,
