@@ -56,3 +56,21 @@ test('the live price service must expect the same Cognito client as the API', (t
   assert.doesNotMatch(mismatch.stderr, /another-client/);
   assert.equal(check('A=1\n', 'B=1\n').status, 1);
 });
+
+test('a failed release keeps a market-data image that has already migrated the database', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'indus-installer-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const restore = (health) => {
+    writeFileSync(join(directory, 'release.env'), 'WEB_IMAGE=r/web@sha256:new\nMARKET_DATA_IMAGE=r/market@sha256:new\n');
+    writeFileSync(join(directory, 'previous-release.env'), 'WEB_IMAGE=r/web@sha256:old\nMARKET_DATA_IMAGE=r/market@sha256:old\n');
+    execFileSync('bash', ['-euo', 'pipefail', '-c', `
+      docker() { if [[ "$1" == compose ]]; then echo id; else echo '${health}'; fi; }
+      ${shellFunction('restore_previous_release')}
+      restore_previous_release "$1"`, 'bash', directory], { stdio: 'pipe' });
+    return readFileSync(join(directory, 'release.env'), 'utf8');
+  };
+  assert.equal(restore('healthy'), 'WEB_IMAGE=r/web@sha256:old\nMARKET_DATA_IMAGE=r/market@sha256:new\n');
+  for (const health of ['starting', 'unhealthy', '']) {
+    assert.equal(restore(health), 'WEB_IMAGE=r/web@sha256:old\nMARKET_DATA_IMAGE=r/market@sha256:old\n');
+  }
+});
