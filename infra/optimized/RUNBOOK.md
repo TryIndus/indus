@@ -21,7 +21,7 @@ and data recovery.
 ## Provision
 
 1. Create GitHub Environments `optimized-production-plan` and
-   `optimized-production`, restricted to `main`. Require approval on the latter.
+   `optimized-production`, restricted to `main`.
 2. Copy the [bootstrap variables example](terraform/bootstrap/terraform.tfvars.example)
    to its ignored counterpart. Supply the account ID and existing OIDC provider
    ARN. Initialize Terraform, review a saved plan, and apply the bootstrap.
@@ -44,8 +44,16 @@ and data recovery.
    | `OPTIMIZED_TERRAFORM_ROLE_ARN` | Optimized apply role |
 
 6. Dispatch `optimized-infrastructure` from `main`. `plan` previews changes;
-   `apply` saves a plan and publishes its summary, then waits for approval
-   before applying that exact plan.
+   `apply` saves a plan, publishes its summary, and applies that exact plan.
+   Neither environment has required reviewers, so `apply` does not pause. Read a
+   `plan` run first.
+
+Changing `instance_type` stops and starts the host. On boot, systemd runs the
+`install-release.sh` left by the last deploy, not the one in the repository. If
+the change also needs a newer script, such as a lower memory requirement, the
+application stays down until `optimized-application` runs `deploy`. Dispatch
+`deploy` as soon as the apply finishes, even if the infrastructure run's site
+check failed.
 
 RDS uses `apply_immediately`: inspect pending modifications before every apply.
 The [capacity retry workflow](../../scripts/capacity/README.md) permits only its
@@ -129,6 +137,13 @@ Use the existing authoritative Route 53 zone:
 | --- | --- | --- |
 | `tryindus.ca` | A | Host Elastic IP |
 | `www.tryindus.ca` | CNAME | `tryindus.ca` |
+| `tryindus.ca` | MX | `fwd1.porkbun.com` (10), `fwd2.porkbun.com` (20) |
+| `tryindus.ca` | TXT | `v=spf1 include:_spf.porkbun.com ~all` |
+
+These records are managed in Route 53 directly, not by the optimized Terraform.
+Porkbun forwards mail for `tryindus.ca`, and its forwarding list is edited in the
+Porkbun account. There are no mailboxes or passwords. The privacy page tells
+people to write to `support@tryindus.ca`, so keep that address forwarded.
 
 Replace any registrar-forwarding `www` record. Keep ports 80 and 443 reachable
 for HTTPS and certificate renewal. Caddy serves both names and permanently
