@@ -57,6 +57,12 @@ struct Step {
     resources: Resources,
     publish_ms_avg: Option<f64>,
     consume_ms_avg: Option<f64>,
+    publish_batch_avg: Option<f64>,
+    consume_batch_avg: Option<f64>,
+    /// Write-ahead log written for each stored event. Growth here means index maintenance is
+    /// getting more expensive as the tables grow.
+    wal_bytes_per_event: Option<f64>,
+    database_blocks_read_per_s: Option<f64>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -65,12 +71,18 @@ struct Histograms {
     publish_count: f64,
     consume_sum: f64,
     consume_count: f64,
+    publish_events: f64,
+    consume_events: f64,
+    wal_bytes: f64,
+    blocks_read: f64,
 }
 
 struct Probe {
     cfg: Config,
     http: reqwest::Client,
     pool: Option<PgPool>,
+    /// Rows present before the test, from `--prefill`.
+    baseline: Rows,
     cursor: i64,
     stats_offset: u64,
     latest_stats: HashMap<String, (f64, f64)>,
@@ -79,6 +91,30 @@ struct Probe {
     peak_stored_per_second: f64,
     previous: Option<Sample>,
     timeline: Vec<Value>,
+}
+
+/// Durable rows, counted separately because every event must have both.
+#[derive(Default, Clone, Copy, Serialize)]
+struct Rows {
+    identities: i64,
+    market: i64,
+}
+
+impl Rows {
+    async fn count(pool: &PgPool) -> Result<Self> {
+        let (identities, market) = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT (SELECT count(*) FROM market_data.consumed_events), \
+                    (SELECT count(*) FROM market_data.quotes) + (SELECT count(*) FROM market_data.bars)",
+        )
+        .fetch_one(pool)
+        .await?;
+        Ok(Self { identities, market })
+    }
+
+    /// Events that are completely stored: an identity and a quote or bar.
+    fn stored_since(self, baseline: Self) -> i64 {
+        (self.identities - baseline.identities).min(self.market - baseline.market)
+    }
 }
 
 enum Stop {
@@ -103,12 +139,17 @@ impl Probe {
             ),
             _ => None,
         };
+        let baseline = match &pool {
+            Some(pool) => Rows::count(pool).await?,
+            None => Rows::default(),
+        };
         let mut probe = Self {
             cfg,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(3))
                 .build()?,
             pool,
+            baseline,
             cursor: 0,
             stats_offset: 0,
             latest_stats: HashMap::new(),
@@ -142,7 +183,21 @@ impl Probe {
         Ok(sqlx::query_scalar(sql).fetch_one(pool).await?)
     }
 
-    /// Index-backed, sampled latency of rows stored since the last call.
+    /// Cumulative write-ahead log bytes and blocks read from outside shared buffers.
+    async fn database_io(&self) -> (f64, f64) {
+        let Some(pool) = &self.pool else {
+            return (0., 0.);
+        };
+        sqlx::query_as(
+            "SELECT wal_bytes::float8, (SELECT sum(blks_read)::float8 FROM pg_stat_database) FROM pg_stat_wal",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Index-backed, sampled latency of rows stored since the last call, measured to the commit
+    /// that made each row durable.
     async fn latencies(&mut self) -> Result<Vec<f64>> {
         let Some(pool) = self.pool.clone() else {
             return Ok(Vec::new());
@@ -154,12 +209,12 @@ impl Probe {
         // About 200 sampled rows per call, whatever the rate or backlog.
         let modulus = ((max - self.cursor) / 200).max(1);
         let sql = if self.cfg.kafka {
-            "SELECT (extract(epoch FROM consumed_at - occurred_at)*1000)::float8 FROM market_data.consumed_events \
+            "SELECT (extract(epoch FROM pg_xact_commit_timestamp(xmin) - occurred_at)*1000)::float8 FROM market_data.consumed_events \
              WHERE topic='market.quotes.v1' AND partition_id=0 AND offset_id > $1 AND offset_id <= $2 AND offset_id % $3 = 0"
         } else {
-            "SELECT (extract(epoch FROM c.consumed_at - c.occurred_at)*1000)::float8 \
-             FROM market_data.direct_event_journal j JOIN market_data.consumed_events c USING (event_id) \
-             WHERE j.sequence > $1 AND j.sequence <= $2 AND j.sequence % $3 = 0 AND j.topic='market.quotes.v1'"
+            "SELECT (extract(epoch FROM pg_xact_commit_timestamp(xmin) - occurred_at)*1000)::float8 \
+             FROM market_data.direct_event_journal \
+             WHERE sequence > $1 AND sequence <= $2 AND sequence % $3 = 0 AND topic='market.quotes.v1'"
         };
         let rows: Vec<f64> = sqlx::query_scalar(sql)
             .bind(self.cursor)
@@ -260,7 +315,11 @@ impl Probe {
                 publish_count: m("market_publish_duration_seconds_count"),
                 consume_sum: m("market_consume_persist_duration_seconds_sum"),
                 consume_count: m("market_consume_persist_duration_seconds_count"),
+                publish_events: m("market_publish_batch_size_sum"),
+                consume_events: m("market_consume_batch_size_sum"),
+                ..Histograms::default()
             };
+            (hist.wal_bytes, hist.blocks_read) = self.database_io().await;
         }
         let latencies = self.latencies().await.unwrap_or_default();
         self.read_stats();
@@ -355,6 +414,9 @@ impl Probe {
         );
         let avg = |sum: f64, count: f64| (count > 0.).then(|| sum / count * 1000.);
         let h0 = hist_start.unwrap_or_default();
+        let ratio = |sum: f64, count: f64| (count > 0.).then(|| sum / count);
+        let stored = result.stored_rate * result.seconds;
+        let seconds = result.seconds;
         let step = Step {
             phase,
             publish_ms_avg: avg(
@@ -365,6 +427,16 @@ impl Probe {
                 hist_end.consume_sum - h0.consume_sum,
                 hist_end.consume_count - h0.consume_count,
             ),
+            publish_batch_avg: ratio(
+                hist_end.publish_events - h0.publish_events,
+                hist_end.publish_count - h0.publish_count,
+            ),
+            consume_batch_avg: ratio(
+                hist_end.consume_events - h0.consume_events,
+                hist_end.consume_count - h0.consume_count,
+            ),
+            wal_bytes_per_event: ratio(hist_end.wal_bytes - h0.wal_bytes, stored),
+            database_blocks_read_per_s: ratio(hist_end.blocks_read - h0.blocks_read, seconds),
             result,
             resources,
         };
@@ -477,13 +549,13 @@ fn bottleneck(cfg: &Config, step: &Step, queue_capacity: u64) -> String {
     }
     let queue_full = queue_capacity > 0 && r.queue_depth_max * 10 >= queue_capacity * 9;
     if queue_full && !cfg.kafka {
-        return "database writes: the ingest queue is full while each event commits in its own transaction behind the journal lock".into();
+        return "database writes: the ingest queue is full while batches commit one at a time behind the journal lock".into();
     }
     if queue_full {
-        return "Kafka publication: the ingest queue is full while each delivery is awaited inside a transaction".into();
+        return "Kafka publication: the ingest queue is full while batches are published one transaction at a time".into();
     }
     if cfg.kafka && r.accepted_rate >= 0.97 * r.sent_rate && r.stored_rate < 0.97 * r.sent_rate {
-        return "the Kafka consumer: Kafka accepts events faster than one-at-a-time persistence stores them".into();
+        return "the Kafka consumer: Kafka accepts events faster than batches are persisted".into();
     }
     if r.reasons.iter().any(|x| x.contains("latency")) && r.reasons.len() == 1 {
         return "latency: throughput kept up but p99 crossed the limit".into();
@@ -534,6 +606,12 @@ pub async fn run() -> Result<()> {
     probe.cfg.deadline = Instant::now() + Duration::from_secs(max_minutes * 60);
     probe.post("/speedtest", plan.clone()).await?;
     let started_ns = now_ns();
+    if probe.baseline.identities > 0 {
+        println!(
+            "Database pre-filled with {} events",
+            group(probe.baseline.identities as u64)
+        );
+    }
     let cfg = &probe.cfg;
     println!(
         "Market-data speed test: {} transport{}, ramp from {}/s up to {}/s, {}s steps, p99 limit {:.0} ms",
@@ -667,10 +745,10 @@ pub async fn run() -> Result<()> {
     let _ = probe.post("/stop", json!({})).await;
     let last = probe.previous.unwrap_or_default();
     let durable_rows: Option<i64> = match &probe.pool {
-        Some(pool) => sqlx::query_scalar("SELECT count(*) FROM market_data.consumed_events")
-            .fetch_one(pool)
+        Some(pool) => Rows::count(pool)
             .await
-            .ok(),
+            .ok()
+            .map(|rows| rows.stored_since(probe.baseline)),
         None => None,
     };
     let lost = durable_rows.map(|rows| last.sent as i64 - rows);
@@ -798,6 +876,7 @@ pub async fn run() -> Result<()> {
             "db_latency_ms": std::env::var("MDLOAD_LATENCY_MS").ok(),
             "target_cpus": cfg.target_cpus,
             "db_cpus": cfg.db_cpus,
+            "prefilled_events": probe.baseline.identities,
         },
         "steps": steps,
     });

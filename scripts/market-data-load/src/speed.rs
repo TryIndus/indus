@@ -35,7 +35,7 @@ pub struct Limits {
     pub stored_fraction: f64,
     /// Backlog may grow by at most this fraction of the events sent in the window.
     pub backlog_growth_fraction: f64,
-    /// Schedule-to-insert p99 limit.
+    /// Schedule-to-commit p99 limit.
     pub p99_ms: f64,
 }
 

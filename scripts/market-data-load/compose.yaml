@@ -12,7 +12,7 @@ services:
     cpus: ${MDLOAD_DB_CPUS:-2}
     cpuset: ${MDLOAD_DB_CPUSET:-}
     mem_limit: ${MDLOAD_DB_MEMORY:-1g}
-    command: [postgres, -c, shared_buffers=256MB, -c, max_connections=100]
+    command: [postgres, -c, shared_buffers=256MB, -c, max_connections=100, -c, track_commit_timestamp=on]
     environment:
       POSTGRES_DB: mdload
       POSTGRES_USER: mdload

@@ -379,8 +379,8 @@ async fn speedtest(State(s): State<S>, Json(sp): Json<SpeedPlan>) -> (StatusCode
     (StatusCode::ACCEPTED, Json(json!({"started":true})))
 }
 /// Open-loop scheduler whose rate can change while it runs. Each quote is stamped with
-/// its scheduled wall-clock time (strictly increasing), so `consumed_at - occurred_at`
-/// in PostgreSQL is schedule-to-insert latency.
+/// its scheduled wall-clock time (strictly increasing), so a row's commit timestamp minus
+/// `occurred_at` in PostgreSQL is schedule-to-commit latency.
 async fn speed_schedule(s: S, sp: SpeedPlan) -> Result<()> {
     let plan = Plan {
         seed: sp.seed,

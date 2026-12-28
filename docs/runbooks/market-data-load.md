@@ -39,6 +39,10 @@ Three figures make results comparable:
 - **Events per serial commit.** Before the ramp, one connection commits single rows for five
   seconds. Dividing by that rate removes most of the difference between fast and slow disks.
 
+`--prefill N` stores N earlier events before the ramp, so every run starts with indexes of a
+realistic size instead of an empty database. The GitHub workflow uses 10 million. State the
+number with the result: writes can slow down as tables grow, and an empty database hides it.
+
 To see whether more hardware helps, repeat with `--service-cpus 2` or `--db-cpus 2` on a
 machine with enough cores. An unchanged result means the limit is not CPU.
 
@@ -50,7 +54,8 @@ The result is on the run's summary page and in its artifact. Hosted runners are 
 virtual machines, so read the range as well as the median.
 
 **On a local machine.** Close other heavy programs first and leave the machine alone
-during the run. The script needs 10 GiB of free disk (`MDLOAD_MIN_FREE_GB` changes this).
+during the run. The script needs 10 GiB of free disk (`MDLOAD_MIN_FREE_GB` changes this), plus about
+1 GiB for each million pre-filled events.
 
 ```bash
 scripts/market-data-load/build.sh
@@ -79,13 +84,16 @@ A single speed test takes about 6 to 15 minutes, so the default six runs can tak
    PostgreSQL checkpoints about every 30 seconds and slows down each time, which a short
    step can miss. If the rate does not hold, the tool steps down 10% and tries again, up to
    10 times.
-5. After a final drain it compares events sent with rows stored. Event IDs are unique, so
-   any difference is an unaccounted event.
+5. After a final drain it compares events sent with events stored. An event counts as stored
+   only when it has both an identity row and a quote or bar. Event IDs are unique, so any
+   difference is an unaccounted event.
 
-Latency is `consumed_at - occurred_at` for quotes. Each quote carries its scheduled send
-time, so latency includes the feed, the queue, the transport and the database insert.
+Latency runs from a quote's scheduled send time to the commit of the transaction that stored
+it, from PostgreSQL commit timestamps, so it includes the feed, the queue, the transport and
+the durable write.
 About 200 rows a second are sampled. The likely bottleneck is inferred from container CPU
-and queue depth; it is a pointer, not a profile. If the feed itself falls short, the run
+and queue depth; it is a pointer, not a profile. Each step also records batch sizes, blocks
+read and write-ahead log bytes per event; the last should stay flat as tables grow. If the feed itself falls short, the run
 says so and the result is a lower bound. `--generator-only` measures the feed alone.
 
 ## Quoting a result

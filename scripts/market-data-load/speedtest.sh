@@ -19,7 +19,8 @@ Usage: scripts/market-data-load/speedtest.sh [options]
   --max-rate N                Highest rate to try (default 50000)
   --step-seconds N            Seconds per step (default 15)
   --confirm-seconds N         Seconds the final rate must hold (default 90)
-  --p99-ms N                  Schedule-to-insert p99 limit for a step to pass (default 1000)
+  --prefill N                 Store N earlier events first, so indexes have a realistic size (default 0)
+  --p99-ms N                  Schedule-to-commit p99 limit for a step to pass (default 1000)
   --hot                       Zipf hot-symbol mix instead of uniform
   --max-minutes N             Stop ramping after N minutes (default 15)
 
@@ -28,7 +29,7 @@ separate cores, so the test needs 4 cores by default and never shares one betwee
 USAGE
 }
 
-transport=postgres generator_only=false profile=standard latency=0 service_cpus=1 db_cpus=1
+transport=postgres generator_only=false profile=standard latency=0 service_cpus=1 db_cpus=1 prefill=0
 while (( $# )); do
   case $1 in
     --transport) transport=${2:?}; shift 2 ;;
@@ -41,6 +42,7 @@ while (( $# )); do
     --max-rate) export MDLOAD_MAX_RATE=${2:?}; shift 2 ;;
     --step-seconds) export MDLOAD_STEP_SECONDS=${2:?}; shift 2 ;;
     --confirm-seconds) export MDLOAD_CONFIRM_SECONDS=${2:?}; shift 2 ;;
+    --prefill) prefill=${2:?}; shift 2 ;;
     --p99-ms) export MDLOAD_P99_MS=${2:?}; shift 2 ;;
     --hot) export MDLOAD_HOT=true; shift ;;
     --max-minutes) export MDLOAD_MAX_MINUTES=${2:?}; shift 2 ;;
@@ -53,6 +55,7 @@ if ! [[ $latency =~ ^[0-9]+$ ]]; then echo "--db-latency-ms must be a whole numb
 if ! [[ $service_cpus =~ ^[1-9][0-9]*$ && $db_cpus =~ ^[1-9][0-9]*$ ]]; then
   echo "--service-cpus and --db-cpus must be whole numbers of at least 1" >&2; exit 64
 fi
+if ! [[ $prefill =~ ^(0|[1-9][0-9]*)$ ]]; then echo "--prefill must be a whole number" >&2; exit 64; fi
 min_free_gb=${MDLOAD_MIN_FREE_GB:-10}
 if ! [[ $min_free_gb =~ ^[1-9][0-9]*$ ]]; then echo "MDLOAD_MIN_FREE_GB must be a whole number of at least 1" >&2; exit 64; fi
 min_free_kb=$((min_free_gb * 1048576))
@@ -69,7 +72,10 @@ for port in 25432 29092 28081 28090 28474; do
   fi
 done
 free_kb=$(df -Pk "$root" | awk 'NR==2 {print $4}')
-if (( free_kb < min_free_kb )); then echo "Less than $min_free_gb GiB of disk free; not starting." >&2; exit 1; fi
+# A stored event takes about 1 KiB with its indexes and journal entry.
+if (( free_kb < min_free_kb + prefill )); then
+  echo "Less than $(( (min_free_kb + prefill) / 1048576 )) GiB of disk free; not starting." >&2; exit 1
+fi
 
 export COMPOSE_PROJECT_NAME=indus-mdload
 export MDLOAD_TRANSPORT=$transport MDLOAD_PROFILE=$profile MDLOAD_LATENCY_MS=$latency MDLOAD_GENERATOR_ONLY=$generator_only
@@ -142,13 +148,30 @@ else
     "${compose[@]}" up -d --wait redpanda >> "$MDLOAD_RUN_DIR/startup.log" 2>&1
     "${compose[@]}" run --rm redpanda-init >> "$MDLOAD_RUN_DIR/startup.log" 2>&1
   fi
-  "${compose[@]}" up -d market-data >> "$MDLOAD_RUN_DIR/startup.log" 2>&1
-  ready=false
-  for ((attempt=0; attempt<90; attempt++)); do
-    if curl -fsS http://127.0.0.1:28081/health/ready > "$MDLOAD_RUN_DIR/ready.json" 2>/dev/null; then ready=true; break; fi
-    sleep 1
-  done
-  if [[ $ready != true ]]; then echo "market-data did not become ready; see $MDLOAD_RUN_DIR/containers.log" >&2; exit 1; fi
+  start_service() {
+    "${compose[@]}" up -d market-data >> "$MDLOAD_RUN_DIR/startup.log" 2>&1
+    for ((attempt=0; attempt<90; attempt++)); do
+      if curl -fsS http://127.0.0.1:28081/health/ready > "$MDLOAD_RUN_DIR/ready.json" 2>/dev/null; then return; fi
+      sleep 1
+    done
+    echo "market-data did not become ready; see $MDLOAD_RUN_DIR/containers.log" >&2; exit 1
+  }
+  start_service
+  if (( prefill > 0 )); then
+    # The service has created the schema. It stays down meanwhile, so it does not stream these rows.
+    echo "Storing $prefill earlier events…"
+    "${compose[@]}" stop market-data >> "$MDLOAD_RUN_DIR/startup.log" 2>&1
+    chunk=1000000
+    for ((first=1; first<=prefill; first+=chunk)); do
+      last=$((first + chunk - 1)); if (( last > prefill )); then last=$prefill; fi
+      "${compose[@]}" exec -T postgres psql -q -U mdload -d mdload -v ON_ERROR_STOP=1 \
+        -v first="$first" -v last="$last" -v total="$prefill" -v transport="$transport" -v symbols="$MDLOAD_SYMBOLS" \
+        < "$dir/prefill.sql" >> "$MDLOAD_RUN_DIR/startup.log" 2>&1
+    done
+    "${compose[@]}" exec -T postgres psql -q -U mdload -d mdload -v ON_ERROR_STOP=1 \
+      -c 'VACUUM (ANALYZE)' -c 'CHECKPOINT' >> "$MDLOAD_RUN_DIR/startup.log" 2>&1
+    start_service
+  fi
 fi
 
 # Container stats feed the live display; the watchdog stops the source on unsafe conditions.
