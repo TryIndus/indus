@@ -280,7 +280,9 @@ async fn kafka_batches_match_single_records_and_isolate_malformed_ones() {
     use PersistOutcome::{Duplicate, Rejected, Stored};
     assert_eq!(
         store.persist_batch(&records).await.unwrap(),
-        [Stored, Rejected, Rejected, Rejected, Stored, Duplicate, Duplicate]
+        [
+            Stored, Rejected, Rejected, Rejected, Stored, Duplicate, Duplicate
+        ]
     );
     for (table, index) in [("bars", 0), ("quotes", 1)] {
         assert_eq!(
@@ -300,7 +302,9 @@ async fn kafka_batches_match_single_records_and_isolate_malformed_ones() {
     // A crash after the database commit delivers the same records again.
     assert_eq!(
         store.persist_batch(&records).await.unwrap(),
-        [Duplicate, Rejected, Rejected, Rejected, Duplicate, Duplicate, Duplicate]
+        [
+            Duplicate, Rejected, Rejected, Rejected, Duplicate, Duplicate, Duplicate
+        ]
     );
     let rejected = sqlx::query_as::<_, (i64, Vec<u8>)>(
         "SELECT offset_id, payload FROM market_data.rejected_events \
@@ -344,10 +348,7 @@ async fn a_refused_kafka_batch_stores_nothing_and_is_not_mistaken_for_an_outage(
         quote.ask_price = "1".into();
     }
     let crossed = store
-        .persist_batch(&[
-            record(&events[0], base + 1),
-            record(&events[1], base + 2),
-        ])
+        .persist_batch(&[record(&events[0], base + 1), record(&events[1], base + 2)])
         .await
         .unwrap_err();
     assert!(!crossed.is_unreachable());

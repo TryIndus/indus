@@ -519,9 +519,11 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(offsets.count(), 3);
-        for (topic, partition, expected) in
-            [(QUOTES_TOPIC, 0, 44), (BARS_TOPIC, 0, 8), (QUOTES_TOPIC, 1, 1)]
-        {
+        for (topic, partition, expected) in [
+            (QUOTES_TOPIC, 0, 44),
+            (BARS_TOPIC, 0, 8),
+            (QUOTES_TOPIC, 1, 1),
+        ] {
             assert_eq!(
                 offsets.find_partition(topic, partition).unwrap().offset(),
                 Offset::Offset(expected)
