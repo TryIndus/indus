@@ -1,11 +1,12 @@
 import { Link, Outlet, useRouter } from '@tanstack/react-router'
-import { Bitcoin, ChartNoAxesCombined, FileText, Heart, HelpCircle, LogOut, Menu, Search, Settings, WalletCards, X } from 'lucide-react'
+import { Bitcoin, ChartNoAxesCombined, FileText, Heart, HelpCircle, LogOut, Menu, Search, Settings, X } from 'lucide-react'
 import { useState } from 'react'
 import { useAppContext } from '../app-context'
 
+// Portfolios is left out until a portfolio can be opened, filled, and deleted.
 const links = [
   ['/dashboard', 'Dashboard', ChartNoAxesCombined], ['/search', 'Search', Search], ['/crypto', 'Crypto', Bitcoin],
-  ['/favorites', 'Favorites', Heart], ['/portfolios', 'Portfolios', WalletCards], ['/reports', 'Reports', FileText], ['/settings', 'Settings', Settings],
+  ['/favorites', 'Favorites', Heart], ['/reports', 'Reports', FileText], ['/settings', 'Settings', Settings],
 ] as const
 
 export function AppShell() {

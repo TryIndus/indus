@@ -15,7 +15,8 @@ and data recovery.
   authorized operator identity can be reused.
 - Valkey persists to EBS, but abrupt host loss can lose recent queue work.
 - Monitor memory, CPU credits, disk, database connections, latency, ingestion,
-  and Sidekiq backlog. Retain 4 GiB host memory until a load test supports less.
+  and Sidekiq backlog. `sar -r` on the host keeps
+  a month of memory history.
 
 ## Provision
 

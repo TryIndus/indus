@@ -154,7 +154,7 @@ services:
     environment:
       <<: *platform-workflow-environment
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
       RAILS_ENV: development
       REDIS_URL: redis://redis:6379/0
     restart: unless-stopped

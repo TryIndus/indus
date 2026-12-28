@@ -75,7 +75,7 @@ RSpec.describe Models::GeminiAdapter do
   end
 
   describe "falling back to a second model" do
-    def adapter_for(outcomes, requested, timeouts = [])
+    def adapter_for(outcomes, requested, timeouts = [], waits: [])
       success = fixture
       transport = Object.new
       transport.define_singleton_method(:start) do |*, **options, &block|
@@ -85,7 +85,7 @@ RSpec.describe Models::GeminiAdapter do
           model = request.path[%r{models/([^:]+):}, 1]
           requested << model
           outcome = outcomes.fetch(model)
-          outcome = outcome.shift if outcome.is_a?(Array)
+          outcome = outcome.many? ? outcome.shift : outcome.first if outcome.is_a?(Array)
           raise outcome if outcome.is_a?(Class)
 
           response = Net::HTTPResponse::CODE_TO_OBJ.fetch(outcome).new("1.1", outcome, "response")
@@ -95,7 +95,8 @@ RSpec.describe Models::GeminiAdapter do
         end
         block.call(http)
       end
-      described_class.new(api_key: "key", model: "main", fallback_model: "backup", transport: transport)
+      described_class.new(api_key: "key", model: "main", fallback_model: "backup", report_model: "large", transport: transport)
+        .tap { |adapter| allow(adapter).to receive(:sleep) { |seconds| waits << seconds } }
     end
 
     it "answers with the second model when the first is busy, out of quota, or too slow" do
@@ -110,25 +111,56 @@ RSpec.describe Models::GeminiAdapter do
 
     it "gives up on the first model sooner when someone is waiting for the answer" do
       timeouts = []
-      outcomes = { "main" => Net::ReadTimeout, "backup" => "200" }
+      outcomes = { "large" => Net::ReadTimeout, "main" => Net::ReadTimeout, "backup" => "200" }
       adapter_for(outcomes, [], timeouts).generate(prompt: "hello", purpose: "financial_chat")
-      adapter_for(outcomes, [], timeouts).generate(prompt: "hello", purpose: "research_report")
+      adapter_for(outcomes.merge("main" => "200"), [], timeouts).generate(prompt: "hello", purpose: "research_report")
 
       expect(timeouts).to eq([ 12, 20, 27, 27 ])
     end
 
-    it "tries an overloaded last model once more, except for reports" do
-      { "financial_chat" => %w[main backup backup], "research_report" => %w[main backup] }.each do |purpose, expected|
+    it "keeps trying both models while they are overloaded" do
+      requested, waits = [], []
+      adapter = adapter_for({ "main" => "503", "backup" => %w[503 503 503 200] }, requested, waits: waits)
+
+      expect(adapter.generate(prompt: "hello", purpose: "financial_chat").model).to eq("backup")
+      expect(requested).to eq(%w[main backup] * 4)
+      expect(waits).to eq([ 1, 3, 6 ])
+    end
+
+    it "stops retrying after the last wait or once someone has waited too long" do
+      { 0 => 8, 25 => 2 }.each do |elapsed, attempts|
         requested = []
-        adapter = adapter_for({ "main" => "503", "backup" => %w[503 200] }, requested)
-        allow(adapter).to receive(:sleep)
-        if purpose == "research_report"
-          expect { adapter.generate(prompt: "hello", purpose: purpose) }.to raise_error(ModelGateway::Error, /HTTP 503/)
-        else
-          expect(adapter.generate(prompt: "hello", purpose: purpose).model).to eq("backup")
-        end
-        expect(requested).to eq(expected)
+        adapter = adapter_for({ "main" => "503", "backup" => "503" }, requested)
+        allow(adapter).to receive(:monotonic_now).and_return(0, elapsed)
+
+        expect { adapter.generate(prompt: "hello", purpose: "metric_explanations") }.to raise_error(ModelGateway::Error, /HTTP 503/)
+        expect(requested.length).to eq(attempts)
       end
+    end
+
+    it "retries an overload when the other model is out of quota or hangs, but not a quota on its own" do
+      { [ "503", "429" ] => 8, [ "503", Net::ReadTimeout ] => 8, [ "429", "429" ] => 2 }.each do |(main, backup), attempts|
+        requested = []
+        expect { adapter_for({ "main" => main, "backup" => backup }, requested).generate(prompt: "hello", purpose: "financial_chat") }
+          .to raise_error(ModelGateway::Error)
+        expect(requested.length).to eq(attempts)
+      end
+    end
+
+    it "starts reports with the larger model and leaves their retries to the job" do
+      requested = []
+      adapter_for({ "large" => "200" }, requested).generate(prompt: "hello", purpose: "research_report")
+      expect { adapter_for({ "large" => "503", "main" => "503" }, requested).generate(prompt: "hello", purpose: "research_report") }
+        .to raise_error(ModelGateway::Error, /HTTP 503/)
+      expect(requested).to eq(%w[large large main])
+    end
+
+    it "spends the small daily quota of the larger model only on reports" do
+      allow(ENV).to receive(:fetch).and_call_original
+      allow(ENV).to receive(:fetch).with("GEMINI_API_KEY").and_return("key")
+      adapter = described_class.from_env
+      expect(adapter.instance_variable_get(:@models)).to eq(%w[gemini-3.5-flash-lite gemini-3.1-flash-lite])
+      expect(adapter.instance_variable_get(:@report_models)).to eq(%w[gemini-3.8-flash gemini-3.5-flash-lite])
     end
 
     it "does not repeat a request the provider rejected" do

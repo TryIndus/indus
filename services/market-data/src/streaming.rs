@@ -60,6 +60,8 @@ impl StreamHub {
 
     pub fn subscribe(&self, symbol: &str, last_event_id: Option<&str>) -> Subscription {
         let mut feeds = self.feeds.lock().expect("stream hub lock poisoned");
+        // Any valid symbol can be requested, so forget the ones that nobody reads and that never had an event.
+        feeds.retain(|_, feed| feed.sender.receiver_count() > 0 || feed.last_received.is_some());
         let feed = feeds.entry(symbol.to_owned()).or_insert_with(|| {
             let (sender, _) = broadcast::channel(self.broadcast_capacity);
             SymbolFeed {
@@ -242,6 +244,27 @@ mod tests {
         let evicted = hub.subscribe("AAPL", Some("1"));
         assert_eq!(evicted.replay.len(), 2);
         assert!(evicted.replay_gap);
+    }
+
+    #[test]
+    fn forgets_symbols_without_readers_or_events() {
+        let hub = StreamHub::new(1, 1, Duration::from_secs(30));
+        hub.publish(LiveEvent {
+            id: "1".into(),
+            event_type: "quote",
+            symbol: "AAPL".into(),
+            observed_at: Utc::now(),
+            payload: serde_json::json!({}),
+        });
+        let reader = hub.subscribe("MSFT", None);
+        for index in 0..100 {
+            drop(hub.subscribe(&format!("X{index}"), None));
+        }
+        let _latest = hub.subscribe("TSLA", None);
+        let mut symbols: Vec<_> = hub.feeds.lock().unwrap().keys().cloned().collect();
+        symbols.sort();
+        assert_eq!(symbols, ["AAPL", "MSFT", "TSLA"]);
+        drop(reader);
     }
 
     #[test]

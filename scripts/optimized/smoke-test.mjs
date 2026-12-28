@@ -33,6 +33,7 @@ export async function smoke({ origin, clientId, hostedUi, fetch = globalThis.fet
     const shell = await get(`${origin}/dashboard`);
     if (shell.status !== 200) return `got ${shell.status}`;
     if (shell.headers.get('cache-control') !== 'no-cache') return 'browsers may reuse an old page shell';
+    if (!/script-src 'self'(;|$)/.test(shell.headers.get('content-security-policy') ?? '')) return 'other sites\' scripts are not blocked';
     const assets = [...(await shell.text()).matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)].map((match) => match[1]);
     const scripts = assets.filter((path) => path.endsWith('.js'));
     if (scripts.length === 0) return 'names no script';

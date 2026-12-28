@@ -23,16 +23,20 @@ module V1
       validate_symbol!(symbol) if symbol
       validate_uuid!(attributes[:portfolio_id], "portfolio_id") if attributes[:portfolio_id].present?
       portfolio = policy_scope(Portfolio).includes(:positions).find(attributes[:portfolio_id]) if attributes[:portfolio_id].present?
-      AiUsageLimiter.new(user: Current.user, operation: "chat").consume!
-      snapshot = FundamentalsProvider.default.fetch(symbol: symbol) if symbol
-      evidence = ModelEvidence.for_chat(snapshot: snapshot, portfolio: portfolio)
-      execution = ModelGateway.default.execute(task: "financial_chat",
-        input: { messages: messages, symbol: symbol, portfolio_id: attributes[:portfolio_id] }, evidence: evidence)
+      execution = AiSlots.default.hold(Current.user.id) do
+        AiUsageLimiter.new(user: Current.user, operation: "chat").consume!
+        snapshot = FundamentalsProvider.default.fetch(symbol: symbol) if symbol
+        evidence = ModelEvidence.for_chat(snapshot: snapshot, portfolio: portfolio)
+        ModelGateway.default.execute(task: "financial_chat",
+          input: { messages: messages, symbol: symbol, portfolio_id: attributes[:portfolio_id] }, evidence: evidence)
+      end
       render json: { conversation_id: conversation_id, message: execution.payload.fetch("message"),
         sources: execution.payload.fetch("sources", []), usage: execution.usage }
     end
 
     private
+
+    def waits_on_model? = true
 
     def valid_message?(message)
       %w[user assistant].include?(message["role"]) && message["content"].is_a?(String) &&

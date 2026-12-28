@@ -6,19 +6,14 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 
-const script = fileURLToPath(new URL("./update-staging-images.mjs", import.meta.url));
-const fixtures = {
-	staging: readFileSync(new URL("../../infra/gitops/environments/staging/values.yaml", import.meta.url), "utf8"),
-	production: readFileSync(new URL("../../infra/gitops/environments/production/values.yaml", import.meta.url), "utf8"),
-};
-for (const scenario of ["valid", "production", "malformed", "mixed-registry", "missing-reference"]) {
+const script = fileURLToPath(new URL("./update-production-images.mjs", import.meta.url));
+const fixture = readFileSync(new URL("../../infra/gitops/environments/production/values.yaml", import.meta.url), "utf8");
+for (const scenario of ["valid", "wrong-branch", "malformed", "mixed-registry", "missing-reference"]) {
 	test(scenario, () => {
 		const directory = mkdtempSync(join(tmpdir(), "indus-images-"));
 		try {
-			const environment = scenario === "production" ? "production" : "staging";
-			const fixture = fixtures[environment];
-			const target = join(directory, `infra/gitops/environments/${environment}/values.yaml`);
-			mkdirSync(join(directory, `infra/gitops/environments/${environment}`), { recursive: true });
+			const target = join(directory, "infra/gitops/environments/production/values.yaml");
+			mkdirSync(join(directory, "infra/gitops/environments/production"), { recursive: true });
 			const original = scenario === "missing-reference" ? fixture.replace(/^  web: .*$/m, "") : fixture;
 			writeFileSync(target, original);
 			for (const repository of ["platform-api", "market-data", "research-worker", "web"]) {
@@ -26,9 +21,9 @@ for (const scenario of ["valid", "production", "malformed", "mixed-registry", "m
 				const digest = scenario === "malformed" && repository === "web" ? "bad" : "a".repeat(64);
 				writeFileSync(join(directory, `${repository}.image`), `${account}.dkr.ecr.us-east-1.amazonaws.com/indus/${repository}@sha256:${digest}\n`);
 			}
-			const result = spawnSync(process.execPath, [script], { cwd: directory, env: { ...process.env, GITHUB_REF_NAME: scenario === "production" ? "main" : "staging", GITHUB_SHA: "b".repeat(40) } });
+			const result = spawnSync(process.execPath, [script], { cwd: directory, env: { ...process.env, GITHUB_REF_NAME: scenario === "wrong-branch" ? "staging" : "main", GITHUB_SHA: "b".repeat(40) } });
 			const updated = readFileSync(target, "utf8");
-			if (["valid", "production"].includes(scenario)) {
+			if (scenario === "valid") {
 				assert.equal(result.status, 0, result.stderr.toString());
 				assert.equal((updated.match(/sha256:aaaaaaaa/g) ?? []).length, 4);
 				assert.ok(updated.includes(`releaseId: "${"b".repeat(40)}"`));

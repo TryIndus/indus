@@ -29,4 +29,11 @@ RSpec.configure do |config|
     connection.execute("TRUNCATE TABLE #{tables.map { |table| connection.quote_table_name(table) }.join(', ')} RESTART IDENTITY CASCADE")
     allow(InsightCache).to receive(:default).and_return(InsightCache.new(redis: MemoryRedis.new))
   end
+
+  # Saving a symbol looks it up, so request specs know every symbol unless they say otherwise.
+  config.before(type: :request) do
+    provider = instance_double(Fundamentals::YahooAdapter)
+    allow(provider).to receive(:fetch_many) { |symbols:, **| symbols.index_with { |symbol| symbol } }
+    allow(FundamentalsProvider).to receive(:default).and_return(provider)
+  end
 end

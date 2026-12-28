@@ -10,7 +10,8 @@ class ApplicationController < ActionController::API
   rescue_from Pundit::NotAuthorizedError, with: :render_forbidden
   rescue_from ActiveRecord::RecordNotFound, with: :render_not_found
   rescue_from ActiveRecord::RecordInvalid, with: :render_invalid
-  rescue_from AiUsageLimiter::LimitExceeded, with: :render_rate_limited
+  rescue_from AiUsageLimiter::LimitExceeded, with: :render_quota_exceeded
+  rescue_from AiSlots::LimitExceeded, with: :render_busy
   rescue_from ActionController::BadRequest, ActionController::ParameterMissing, with: :render_bad_request
   rescue_from ModelGateway::Error, with: :render_model_failure
   rescue_from FundamentalsProvider::Error, with: :render_upstream_failure
@@ -56,8 +57,11 @@ class ApplicationController < ActionController::API
     render_problem(status: :unprocessable_content, code: "validation_failed", title: "Validation failed", errors: errors)
   end
 
-  def render_rate_limited
-    response.set_header("Retry-After", "3600")
+  def render_quota_exceeded = render_rate_limited(retry_after: 1.hour)
+  def render_busy = render_rate_limited(retry_after: 5.seconds)
+
+  def render_rate_limited(retry_after:)
+    response.set_header("Retry-After", retry_after.to_i.to_s)
     render_problem(status: :too_many_requests, code: "rate_limited", title: "Request quota exceeded")
   end
 

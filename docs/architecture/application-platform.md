@@ -10,6 +10,8 @@
 
 `apps/platform-api` owns users, favorites, portfolios, positions, reports, audit records, idempotency, quotas, and the transactional outbox. Controllers authenticate a caller, policies authorize the requested resource, and database constraints preserve durable invariants. Tenant-owned queries are scoped before lookup so an identifier from another tenant is indistinguishable from a missing resource.
 
+Idempotency records live for 24 hours, and the outbox process deletes expired ones every hour. Reads that reach the market data provider share a limit of 120 a minute per person.
+
 Rails also owns two provider boundaries:
 
 - The fundamentals interface preserves current Yahoo Finance behavior behind normalized application types. Indus symbols use a slash for crypto pairs (`BTC/USD`) and a dot for share classes (`BRK.B`); `YahooSymbol` translates them at the adapter, so provider spellings must not reach new code.
@@ -41,6 +43,8 @@ Audit events record actor, action, resource, outcome, correlation ID, and bounde
 
 The gateway selects a server-configured model by task. Prompt templates, structured output schemas, server-side evidence allowlists, timeouts, and quotas are application-owned and versioned independently from the Gemini adapter. Citations must exactly match one of the bounded evidence records supplied by the server; provider-specific response objects never leave the adapter. Normalized errors distinguish authentication, quota, timeout, safety rejection, malformed output, and upstream availability so callers can apply bounded retry behavior.
 
+Chat and explanation requests wait on the model outside any database transaction. They first reserve their idempotency key, and a repeat of the same request receives a conflict until the first one finishes. A failed request frees its key. Each API process admits at most five of these requests at once and three per person, which leaves threads free for every other page. The rest are asked to retry after five seconds and use no quota.
+
 Metric explanations use only public fundamentals, so Rails stores each answer for one hour in the Redis-compatible store that Sidekiq uses (Valkey in the optimized runtime) and serves it to every user. The key combines the prompt version, the symbol, and the exact list of metrics. An answer is stored only when every requested figure was available. Reading a stored answer has its own, larger limit, and if the store is unavailable the model is asked instead. The browser also keeps an answer for 15 minutes. Chat and reports are not shared.
 
 Live model calls are not part of deterministic CI. Fixture-backed contract tests and golden evaluations cover request construction, output validation, safety failures, timeouts, and malformed responses. Workload identity injects the personal Gemini token from Secrets Manager without rebuilding an image.
@@ -50,6 +54,10 @@ Live model calls are not part of deterministic CI. Fixture-backed contract tests
 The default Compose profile starts PostgreSQL and Redis on loopback-only ports with isolated named volumes. The optional `application` profile builds Rails and React containers and exposes them only on loopback. Local credentials are disposable development values and must never be reused outside this Compose project.
 
 Kafka, Temporal, and the Rust service run alongside the application profile. Managed AWS services use the same contracts as local adapters.
+
+## Deployment boundary
+
+Application and infrastructure deployment workflows run only from `main` and target only production. The staging Terraform and GitOps configuration stays in the repository and CI validates it, but no workflow deploys it.
 
 ## Rollback
 

@@ -28,7 +28,9 @@ The service fails closed when required identity, database, or model configuratio
 | `COGNITO_CLIENT_ID` | Public app-client ID accepted by the API |
 | `COGNITO_USERINFO_URL` | HTTPS Cognito user-info endpoint used to retrieve verified profile attributes |
 | `GEMINI_API_KEY` | Server-side Gemini credential |
-| `GEMINI_MODEL` | Model selection; defaults to `gemini-3.8-flash` |
+| `GEMINI_MODEL` | First model for insights, briefs, and chat; defaults to `gemini-3.5-flash-lite` |
+| `GEMINI_FALLBACK_MODEL` | Used when the first is overloaded, slow, or out of quota; defaults to `gemini-3.1-flash-lite` |
+| `GEMINI_REPORT_MODEL` | First model for reports, which fall back to `GEMINI_MODEL`; defaults to `gemini-3.8-flash` |
 | `OTEL_TRACES_EXPORTER` | Trace exporter; defaults to `none` so local and test runs make no export attempts |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP collector endpoint when the exporter is explicitly enabled |
 

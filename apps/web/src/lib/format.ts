@@ -8,3 +8,8 @@ export function money(value: number, currency = 'USD', options: Intl.NumberForma
 export function currencyCode(value: unknown): string {
   return typeof value === 'string' && /^[A-Z]{3}$/.test(value) ? value : 'USD'
 }
+
+/** The viewer's local time with its zone, so it cannot be confused with exchange times on the same page. */
+export function clockTime(timestamp: string): string {
+  return new Date(timestamp).toLocaleTimeString([], { timeZoneName: 'short' })
+}

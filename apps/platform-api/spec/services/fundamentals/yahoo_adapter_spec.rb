@@ -176,6 +176,15 @@ RSpec.describe Fundamentals::YahooAdapter do
       .to raise_error(FundamentalsProvider::Error, /invalid symbol/)
   end
 
+  it "treats dropped and refused connections as a provider outage" do
+    [ EOFError, OpenSSL::SSL::SSLError, Net::ReadTimeout, Net::HTTPBadResponse, Errno::ECONNRESET ].each do |failure|
+      transport = Class.new { define_singleton_method(:start) { |*, **| raise failure } }
+
+      expect { described_class.new(transport: transport).fetch_many(symbols: [ "AAPL" ], timeout: 3) }
+        .to raise_error(FundamentalsProvider::Error, /#{failure}/)
+    end
+  end
+
   it "classifies absent, malformed, and unavailable provider responses" do
     empty = FakeFundamentalsTransport.new(body: '{"spark":{"result":[]}}')
     expect { described_class.new(transport: empty).fetch(symbol: "AAPL") }

@@ -10,10 +10,9 @@ function readinessConfiguration() {
 	const source = {
 		NEXT_PUBLIC_SUPABASE_URL: process.env.NEXT_PUBLIC_SUPABASE_URL,
 		NEXT_PUBLIC_SUPABASE_ANON_KEY: process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY,
-		ALPACA_API_KEY: process.env.ALPACA_API_KEY ?? process.env.NEXT_PUBLIC_ALPACA_API_KEY,
-		ALPACA_SECRET_KEY: process.env.ALPACA_SECRET_KEY ?? process.env.NEXT_PUBLIC_ALPACA_SECRET_KEY,
-		ALPACA_IS_PAPER:
-			process.env.ALPACA_IS_PAPER ?? process.env.NEXT_PUBLIC_ALPACA_IS_PAPER ?? "true",
+		ALPACA_API_KEY: process.env.ALPACA_API_KEY,
+		ALPACA_SECRET_KEY: process.env.ALPACA_SECRET_KEY,
+		ALPACA_IS_PAPER: process.env.ALPACA_IS_PAPER ?? "true",
 		GEMINI_API_KEY: process.env.GEMINI_API_KEY,
 	};
 

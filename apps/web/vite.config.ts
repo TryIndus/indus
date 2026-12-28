@@ -10,6 +10,8 @@ export default defineConfig(({ mode }) => {
     plugins: [react(), tailwindcss()],
     define: { global: 'globalThis' },
     server: streamProxyTarget ? { proxy: { '/stream': { target: streamProxyTarget, changeOrigin: true } } } : undefined,
+    // The browser tests serve the build with the production content security policy.
+    preview: process.env.E2E_CSP ? { headers: { 'Content-Security-Policy': process.env.E2E_CSP } } : undefined,
     test: {
       environment: 'jsdom',
       environmentOptions: { jsdom: { url: 'http://localhost/' } },

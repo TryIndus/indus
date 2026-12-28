@@ -11,11 +11,27 @@ export const CHART_RANGES = [
 ] as const
 export type ChartRange = (typeof CHART_RANGES)[number]['value']
 
-/** Seconds since the epoch, shifted so that the chart's UTC axis reads as exchange-local time. */
+/** Seconds since the epoch, shifted so that the chart's UTC axis reads as local time in the chart's zone. */
 export interface ChartBar { time: number; open: number; high: number; low: number; close: number; volume: number }
 
 const HOUR = 3_600_000
 const LIVE_WINDOW_SECONDS = 5 * 60
+
+/** Markets that never close report UTC. Their intraday charts use the viewer's zone, like the live price beside them. */
+export function chartZone(timezone: string, intraday: boolean, viewer = Intl.DateTimeFormat().resolvedOptions().timeZone): string {
+  return intraday && timezone === 'UTC' ? viewer : timezone
+}
+
+/** A chart time with its zone, such as "Dec 24, 2026, 1:00 PM EST". Daily bars show only the date. */
+export function barTime(time: number, intraday: boolean, timezone: string): string {
+  const date = new Date(time * 1000)
+  const text = date.toLocaleString('en-US', { timeZone: 'UTC', year: 'numeric', month: 'short', day: 'numeric', ...(intraday ? { hour: 'numeric', minute: '2-digit' } : {}) })
+  if (!intraday) return text
+  let zone = 'UTC'
+  try { zone = new Intl.DateTimeFormat('en-US', { timeZone: timezone, timeZoneName: 'short' }).formatToParts(date).find(part => part.type === 'timeZoneName')?.value ?? zone }
+  catch { /* exchangeClock also reads an unknown zone as UTC. */ }
+  return `${text} ${zone}`
+}
 
 export function exchangeClock(timezone: string): (milliseconds: number) => number {
   let formatter: Intl.DateTimeFormat
@@ -36,10 +52,10 @@ export function exchangeClock(timezone: string): (milliseconds: number) => numbe
 }
 
 /** Joins pages oldest first. The chart requires strictly increasing times, so overlaps are dropped. */
-export function chartBars(pages: MarketBars[]): ChartBar[] {
+export function chartBars(pages: MarketBars[], timezone?: string): ChartBar[] {
   const result: ChartBar[] = []
   for (const page of pages) {
-    const clock = exchangeClock(page.timezone)
+    const clock = exchangeClock(timezone ?? page.timezone)
     for (const { timestamp, ...prices } of page.bars) {
       const time = clock(Date.parse(timestamp))
       if (time > (result.at(-1)?.time ?? -Infinity)) result.push({ time, ...prices })

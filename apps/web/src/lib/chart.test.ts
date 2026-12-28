@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { chartBars, exchangeClock, liveBar, pricePrecision } from './chart'
+import { barTime, chartBars, chartZone, exchangeClock, liveBar, pricePrecision } from './chart'
 
 const bar = (timestamp: string, close = 1) => ({ timestamp, open: close, high: close, low: close, close, volume: 1 })
 const page = (bars: ReturnType<typeof bar>[]) => ({ symbol: 'AAPL', currency: 'USD', timezone: 'America/New_York', range: '1d' as const, bars })
@@ -11,6 +11,17 @@ describe('chart data', () => {
     expect(clock(Date.parse('2026-12-23T14:30:00Z'))).toBe(at('2026-12-23T09:30:00Z'))
     expect(clock(Date.parse('2026-07-01T13:30:00Z'))).toBe(at('2026-07-01T09:30:00Z'))
     expect(exchangeClock('Not/AZone')(Date.parse('2026-07-01T13:30:00Z'))).toBe(at('2026-07-01T13:30:00Z'))
+  })
+
+  it('shows intraday crypto in the viewer\'s zone and names the zone', () => {
+    expect(chartZone('UTC', true, 'America/Toronto')).toBe('America/Toronto')
+    expect(chartZone('UTC', false, 'America/Toronto')).toBe('UTC')
+    expect(chartZone('America/New_York', true, 'Asia/Tokyo')).toBe('America/New_York')
+    const [bitcoin] = chartBars([{ ...page([bar('2026-12-27T12:58:00Z')]), timezone: 'UTC' }], 'America/Toronto')
+    expect(barTime(bitcoin.time, true, 'America/Toronto')).toBe('Dec 27, 2026, 7:58 AM EST')
+    expect(barTime(at('2026-07-01T09:30:00Z'), true, 'America/New_York')).toBe('Jul 1, 2026, 9:30 AM EDT')
+    expect(barTime(at('2026-07-01T09:30:00Z'), true, 'Not/AZone')).toBe('Jul 1, 2026, 9:30 AM UTC')
+    expect(barTime(at('2026-12-24T00:00:00Z'), false, 'UTC')).toBe('Dec 24, 2026')
   })
 
   it('joins older pages and drops overlapping bars', () => {
