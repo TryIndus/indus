@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use async_trait::async_trait;
-use chrono::{DateTime, SubsecRound, Utc};
+use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 use thiserror::Error;
 use uuid::Uuid;
@@ -69,8 +69,11 @@ impl Prepared {
     fn new(event: NormalizedEvent, position: Option<(i32, i64)>) -> Result<Self, StoreError> {
         let envelope = event.envelope()?;
         let event_id = Uuid::parse_str(&envelope.event_id).map_err(|_| StoreError::EventId)?;
-        // PostgreSQL keeps microseconds, and the stored value is compared with this one.
-        let occurred_at = timestamp(envelope.occurred_at.as_ref(), "occurred_at")?.trunc_subsecs(6);
+        let occurred_at = timestamp(envelope.occurred_at.as_ref(), "occurred_at")?;
+        // The value PostgreSQL returns, in whole microseconds and without leap seconds, because the
+        // two are compared to tell new events from duplicates.
+        let occurred_at = DateTime::from_timestamp_micros(occurred_at.timestamp_micros())
+            .ok_or(EventError::InvalidTimestamp("occurred_at"))?;
         match &event {
             NormalizedEvent::Bar(event) => {
                 timestamp(event.window_start.as_ref(), "window_start")?;

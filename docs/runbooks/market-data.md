@@ -57,7 +57,7 @@ Never log or paste tokens, Alpaca credentials, raw provider payloads, or MSK OAu
 
 ## Upgrading to time-ordered indexes
 
-Migrations 0003 and 0004 replace the indexes that lead with the event ID. They run when the service starts and block market-data writes while the indexes build. Check the size first:
+Migration 0003 replaces the indexes that lead with the event ID. It runs when the service starts and block market-data writes while the indexes build. Check the size first:
 
 ```sql
 SELECT relname, n_live_tup, pg_size_pretty(pg_total_relation_size(relid))
@@ -82,7 +82,7 @@ CREATE UNIQUE INDEX CONCURRENTLY ON market_data.bars_YYYY_MM (symbol, interval_n
 
 An interrupted concurrent build leaves an invalid index. Drop it and build it again before deploying.
 
-**The previous image cannot run after this migration.** It refuses to start against a newer schema, and its duplicate check names a constraint that no longer exists. Take a snapshot before deploying, and recover from a problem with a forward fix. In a rolling deployment the old pod stops storing events once 0004 commits, so prefer replacing all pods at once.
+**The previous image cannot run after this migration.** It refuses to start against a newer schema, and its duplicate check names a constraint that no longer exists. Take a snapshot before deploying, and recover from a problem with a forward fix. The migration is one transaction, so an upgrade interrupted before it commits leaves the previous image usable. When a release fails, the optimized-host installer restores the previous images but keeps a healthy new market-data image for this reason. In a rolling deployment the old pod stops storing events once the migration commits, so prefer replacing all pods at once.
 
 ## Retention and rollback
 

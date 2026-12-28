@@ -142,15 +142,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut pipeline_shutdown = shutdown_rx.clone();
     tasks.spawn(async move {
         loop {
-            let first = tokio::select! {
-                changed = pipeline_shutdown.changed() => {
-                    if changed.is_err() || *pipeline_shutdown.borrow() { return Ok(()); }
-                    continue;
-                }
-                event = event_rx.recv() => match event {
-                    Some(event) => event,
-                    None => return Ok(()),
-                }
+            // The provider closes the channel when it stops, so events it queued are still stored.
+            let Some(first) = event_rx.recv().await else {
+                return Ok(());
             };
             let mut batch = vec![first];
             let deadline = time::Instant::now() + BATCH_LINGER;

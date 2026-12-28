@@ -122,7 +122,14 @@ pub trait EventPublisher: Send + Sync {
 
 pub struct KafkaPublisher {
     producer: FutureProducer<KafkaContext>,
-    transaction: Mutex<()>,
+    /// Held for a whole transaction. A call that timed out must be repeated before anything else.
+    unfinished: Mutex<Option<TransactionCall>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TransactionCall {
+    Commit,
+    Abort,
 }
 
 impl KafkaPublisher {
@@ -145,7 +152,7 @@ impl KafkaPublisher {
             .map_err(|error| KafkaError::Transaction(error.to_string()))?;
         Ok(Self {
             producer,
-            transaction: Mutex::new(()),
+            unfinished: Mutex::new(None),
         })
     }
 
@@ -197,53 +204,82 @@ impl EventPublisher for KafkaPublisher {
         if events.is_empty() {
             return Ok(());
         }
-        let _transaction = self.transaction.lock().await;
+        let mut unfinished = self.unfinished.lock().await;
+        if let Some(call) = *unfinished {
+            // If an earlier commit now succeeds, publishing its batch again only adds duplicates.
+            let result = self.finish(call, &mut unfinished).await;
+            if unfinished.is_some() {
+                return result;
+            }
+        }
         self.producer
             .begin_transaction()
             .map_err(|error| KafkaError::Transaction(error.to_string()))?;
-        let delivered = self.deliver(events).await;
-        let producer = self.producer.clone();
-        // librdkafka blocks the calling thread here, and the service may have only one for async work.
-        task::spawn_blocking(move || match delivered {
-            Ok(()) => commit(&producer),
+        match self.deliver(events).await {
+            Ok(()) => self.finish(TransactionCall::Commit, &mut unfinished).await,
             Err(error) => {
-                abort(&producer);
+                let _ = self.finish(TransactionCall::Abort, &mut unfinished).await;
                 Err(error)
             }
-        })
-        .await?
+        }
     }
 }
 
-fn commit(producer: &FutureProducer<KafkaContext>) -> Result<(), KafkaError> {
+impl KafkaPublisher {
+    async fn finish(
+        &self,
+        call: TransactionCall,
+        unfinished: &mut Option<TransactionCall>,
+    ) -> Result<(), KafkaError> {
+        *unfinished = Some(call);
+        let producer = self.producer.clone();
+        // librdkafka blocks the calling thread, and the service may have one for all async work.
+        let (result, left) = task::spawn_blocking(move || match call {
+            TransactionCall::Commit => commit(&producer),
+            TransactionCall::Abort => abort(&producer),
+        })
+        .await?;
+        *unfinished = left;
+        result
+    }
+}
+
+type Finished = (Result<(), KafkaError>, Option<TransactionCall>);
+
+fn commit(producer: &FutureProducer<KafkaContext>) -> Finished {
     // Delivery is reported just before librdkafka stops counting the message as in flight. Committing
     // within that gap makes the flush inside commit_transaction sit out a fixed 100 ms poll.
     let settled = Instant::now() + Duration::from_millis(50);
     while producer.in_flight_count() > 0 && Instant::now() < settled {
         thread::sleep(Duration::from_micros(50));
     }
-    let mut attempts = 0;
-    loop {
-        attempts += 1;
-        match producer.commit_transaction(Timeout::After(Duration::from_secs(15))) {
-            Ok(()) => return Ok(()),
-            // A commit that timed out is still running and is resumed by calling it again.
-            Err(rdkafka::error::KafkaError::Transaction(error))
-                if error.is_retriable() && attempts < 3 => {}
-            Err(error) => {
-                // Without an abort the next begin_transaction is refused. If the commit did reach
-                // the broker, the retried batch is recorded as duplicates.
-                abort(producer);
-                return Err(KafkaError::Transaction(error.to_string()));
-            }
+    match producer.commit_transaction(Timeout::After(Duration::from_secs(15))) {
+        Ok(()) => (Ok(()), None),
+        Err(error) => {
+            // A commit that timed out is still running, and librdkafka refuses to abort it.
+            let left = if is_retriable(&error) {
+                Some(TransactionCall::Commit)
+            } else {
+                abort(producer).1
+            };
+            (Err(KafkaError::Transaction(error.to_string())), left)
         }
     }
 }
 
-fn abort(producer: &FutureProducer<KafkaContext>) {
-    if let Err(error) = producer.abort_transaction(Timeout::After(Duration::from_secs(5))) {
-        warn!(%error, "Kafka transaction could not be aborted");
+fn abort(producer: &FutureProducer<KafkaContext>) -> Finished {
+    match producer.abort_transaction(Timeout::After(Duration::from_secs(5))) {
+        Ok(()) => (Ok(()), None),
+        Err(error) => {
+            warn!(%error, "Kafka transaction could not be aborted");
+            let left = is_retriable(&error).then_some(TransactionCall::Abort);
+            (Err(KafkaError::Transaction(error.to_string())), left)
+        }
     }
+}
+
+fn is_retriable(error: &rdkafka::error::KafkaError) -> bool {
+    matches!(error, rdkafka::error::KafkaError::Transaction(error) if error.is_retriable())
 }
 
 pub async fn run_consumer<S: EventStore + 'static>(
