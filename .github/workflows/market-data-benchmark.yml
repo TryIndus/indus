@@ -29,10 +29,14 @@ permissions:
 
 jobs:
   benchmark:
-    name: Capacity benchmark
+    name: Capacity benchmark (${{ matrix.transport }})
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.label.name == 'benchmark' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        transport: ${{ fromJSON(inputs.transport && inputs.transport != 'both' && format('["{0}"]', inputs.transport) || '["postgres","kafka"]') }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -52,9 +56,9 @@ jobs:
         env:
           MDLOAD_HOST_LABEL: GitHub-hosted ubuntu-24.04 runner
           MDLOAD_MIN_FREE_GB: "4"
-          TRANSPORT: ${{ inputs.transport || 'both' }}
+          TRANSPORT: ${{ matrix.transport }}
           RUNS: ${{ inputs.runs || 3 }}
-          PREFILL: ${{ inputs.prefill || 10000000 }}
+          PREFILL: ${{ format('{0}', inputs.prefill) || 10000000 }}
         run: >-
           scripts/market-data-load/benchmark.sh --transport "$TRANSPORT" --runs "$RUNS"
           -- --prefill "$PREFILL" --start-rate 1250
@@ -67,7 +71,7 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: market-data-benchmark-${{ github.run_attempt }}
+          name: market-data-benchmark-${{ matrix.transport }}-${{ github.run_attempt }}
           path: scripts/market-data-load/runs/
           if-no-files-found: ignore
           retention-days: 90

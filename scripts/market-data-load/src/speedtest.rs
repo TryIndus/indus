@@ -196,8 +196,8 @@ impl Probe {
         .unwrap_or_default()
     }
 
-    /// Index-backed, sampled latency of rows stored since the last call, measured to the commit
-    /// that made each row durable.
+    /// Index-backed, sampled latency of rows stored since the last call, measured to the
+    /// commit timestamp, which PostgreSQL takes just before the commit's final log flush.
     async fn latencies(&mut self) -> Result<Vec<f64>> {
         let Some(pool) = self.pool.clone() else {
             return Ok(Vec::new());

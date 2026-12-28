@@ -88,9 +88,10 @@ A single speed test takes about 6 to 15 minutes, so the default six runs can tak
    only when it has both an identity row and a quote or bar. Event IDs are unique, so any
    difference is an unaccounted event.
 
-Latency runs from a quote's scheduled send time to the commit of the transaction that stored
-it, from PostgreSQL commit timestamps, so it includes the feed, the queue, the transport and
-the durable write.
+Latency runs from a quote's scheduled send time to the commit timestamp of the transaction
+that stored it, so it includes the feed, the queue, the transport and every insert.
+PostgreSQL takes that timestamp just before the final log flush, so one flush is not included;
+`calibration.serial_commits_per_s` in `speedtest.json` shows how long a flush takes.
 About 200 rows a second are sampled. The likely bottleneck is inferred from container CPU
 and queue depth; it is a pointer, not a profile. Each step also records batch sizes, blocks
 read and write-ahead log bytes per event; the last should stay flat as tables grow. If the feed itself falls short, the run

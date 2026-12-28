@@ -1,9 +1,10 @@
 -- Stores events first..last of :total as if the service had received them earlier, at 5,000 a second
--- ending an hour ago. Event IDs are as random as the real ones. Rows are consistent by construction,
--- so foreign key checks are skipped.
+-- ending an hour ago. Event IDs are as random as the real ones. One transaction keeps now(), and so
+-- each event's time, the same in every table; foreign key checks are skipped only to save time.
 SET session_replication_role = replica;
 SET synchronous_commit = off;
 
+BEGIN;
 CREATE TEMP VIEW batch AS
 SELECT i,
        md5('prefill-' || i)::uuid AS event_id,
@@ -31,3 +32,4 @@ INSERT INTO market_data.direct_event_journal (event_id, occurred_at, topic, payl
 SELECT event_id, occurred_at, 'market.quotes.v1', convert_to(repeat(md5(i::text), 10), 'UTF8')
 FROM batch
 WHERE :'transport' = 'postgres';
+COMMIT;
