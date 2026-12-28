@@ -57,7 +57,7 @@ Never log or paste tokens, Alpaca credentials, raw provider payloads, or MSK OAu
 
 ## Upgrading to time-ordered indexes
 
-Migration 0003 replaces the indexes that lead with the event ID. It runs when the service starts and block market-data writes while the indexes build. Check the size first:
+Migration 0003 replaces the indexes that lead with the event ID. It runs when the service starts and blocks market-data writes while the indexes build. Check the size first:
 
 ```sql
 SELECT relname, n_live_tup, pg_size_pretty(pg_total_relation_size(relid))

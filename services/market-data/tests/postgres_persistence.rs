@@ -324,6 +324,46 @@ async fn kafka_batches_match_single_records_and_isolate_malformed_ones() {
 }
 
 #[tokio::test]
+async fn repeats_within_a_batch_keep_the_offset_of_the_first_copy() {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("skipping PostgreSQL integration test: TEST_DATABASE_URL is unset");
+        return;
+    };
+    let store = PostgresStore::connect(&database_url).await.unwrap();
+    let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
+    let base = unused_offsets();
+    let quote = unique_events("kafka-repeat").remove(1);
+    // Enough events with the same time that an order without a tie-break mixes the copies up.
+    let events = (0..50)
+        .map(|index| with_id(&quote, &format!("repeat-{index}")))
+        .collect::<Vec<_>>();
+    let records = events
+        .iter()
+        .chain(&events)
+        .zip(base..)
+        .map(|(event, offset)| KafkaRecord {
+            // Its own partition, so this range cannot overlap another test's offsets.
+            partition: 32_766,
+            ..record(event, offset)
+        })
+        .collect::<Vec<_>>();
+
+    let outcomes = store.persist_batch(&records).await.unwrap();
+    assert_eq!(outcomes[..50], [PersistOutcome::Stored; 50]);
+    assert_eq!(outcomes[50..], [PersistOutcome::Duplicate; 50]);
+    for (event, expected) in events.iter().zip(base..) {
+        let offset = sqlx::query_scalar::<_, i64>(
+            "SELECT offset_id FROM market_data.consumed_events WHERE event_id = $1",
+        )
+        .bind(id(event))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(offset, expected);
+    }
+}
+
+#[tokio::test]
 async fn a_refused_kafka_batch_stores_nothing_and_is_not_mistaken_for_an_outage() {
     let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
         eprintln!("skipping PostgreSQL integration test: TEST_DATABASE_URL is unset");

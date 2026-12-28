@@ -472,13 +472,15 @@ impl IdentityRows {
     ) -> Result<HashSet<(Uuid, DateTime<Utc>)>, StoreError> {
         // Naming the conflict target keeps a reused Kafka offset an error instead of a silent skip.
         // A fixed insert order keeps two consumers replaying the same records from deadlocking.
+        // Arrival order breaks ties, so a repeated event keeps the offset of its first copy.
         let rows = sqlx::query_as::<_, (Uuid, DateTime<Utc>)>(
             "INSERT INTO market_data.consumed_events \
              (event_id, topic, partition_id, offset_id, occurred_at) \
              SELECT event_id, topic, partition_id, offset_id, occurred_at \
              FROM UNNEST($1::uuid[], $2::text[], $3::integer[], $4::bigint[], $5::timestamptz[]) \
-               AS batch(event_id, topic, partition_id, offset_id, occurred_at) \
-             ORDER BY occurred_at, event_id \
+               WITH ORDINALITY \
+               AS batch(event_id, topic, partition_id, offset_id, occurred_at, ord) \
+             ORDER BY occurred_at, event_id, ord \
              ON CONFLICT (occurred_at, event_id) DO NOTHING \
              RETURNING event_id, occurred_at",
         )
