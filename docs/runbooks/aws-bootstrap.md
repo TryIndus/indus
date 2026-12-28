@@ -29,8 +29,17 @@ Set `terraform_execution_role_arns` to the pre-provisioned production
 execution-role ARN. This grants that role access to its shared state role
 without the operator-only MFA condition.
 
+Shared state is stored in the bucket that this stack creates. For an existing
+account, copy `backend.hcl.example` to the ignored `backend.hcl`, fill it in, and
+run the commands below. For a new account, first create an ignored
+`backend_override.tf` containing `terraform { backend "local" {} }` and run
+`init` without `-backend-config`. After the first apply, fill in `backend.hcl`
+from the outputs, delete the override, and run
+`init -migrate-state -backend-config=backend.hcl`.
+
 ```bash
-terraform -chdir=infra/terraform/bootstrap/shared init
+terraform -chdir=infra/terraform/bootstrap/shared init \
+  -backend-config=backend.hcl
 terraform -chdir=infra/terraform/bootstrap/shared plan -out=shared.tfplan
 terraform -chdir=infra/terraform/bootstrap/shared show shared.tfplan
 ```

@@ -16,11 +16,11 @@ The Google client secret lives in Cognito and Google only. It is not in Terrafor
 2. **Cognito console.** Open the user pool, then Social and external providers, and add Google with the client ID and secret. Use the scopes `profile email openid`. Map `email` to `email`, `email_verified` to `email_verified`, and `name` to `name`. Rails rejects users whose email is not verified, so the `email_verified` mapping is required.
 3. **Terraform.** Dispatch `optimized-infrastructure` with `apply`. This lets the web client use Google. It fails if step 2 has not been done.
 4. **Web app.** Set the variable `OPTIMIZED_COGNITO_HOSTED_UI` in the GitHub environment `optimized-production` to `<hosted-domain>`, then publish and deploy the application.
-5. **Test it.** Sign in with a Google account, open a stock, sign out, and cancel one attempt at Google to check that `/auth` explains it. The consent screen can still be in testing: Google's test-user list and seven-day expiry do not apply to an app that asks only for these three scopes.
-6. **Publish the consent screen.** Google needs the privacy policy to be live first, so do this after step 4. On the Branding page, set the home page to `https://tryindus.ca` and the privacy policy to `https://tryindus.ca/privacy`, then publish the app on the Audience page.
+5. **Verification.** Sign in with a Google account, open a stock, sign out, and cancel one attempt at Google to check that `/auth` explains it. The consent screen can still be in testing: Google's test-user list and seven-day expiry do not apply to an app that asks only for these three scopes.
+6. **Publish the consent screen.** Google requires a live privacy policy, so complete step 4 first. On the Branding page, set the home page to `https://tryindus.ca` and the privacy policy to `https://tryindus.ca/privacy`, then publish the app on the Audience page.
 
 `/privacy` states what Indus stores and which providers receive it. Update it in the same change as any new data collection, provider, or Google scope. Google requires it to stay linked from the home page.
 
-## Turn it off
+## Disable
 
-Clear `OPTIMIZED_COGNITO_HOSTED_UI`, then publish and deploy. Password sign-in is unaffected. Users who only signed in with Google cannot reach their account until it is back.
+Clear `OPTIMIZED_COGNITO_HOSTED_UI`, then publish and deploy. Password sign-in is unaffected. Users who only signed in with Google cannot access their account until it is re-enabled.

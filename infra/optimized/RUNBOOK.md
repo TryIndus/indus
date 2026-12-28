@@ -21,7 +21,7 @@ and data recovery.
 ## Provision
 
 1. Create GitHub Environments `optimized-production-plan` and
-   `optimized-production`, restricted to `main`. Require approval on the latter.
+   `optimized-production`, restricted to `main`.
 2. Copy the [bootstrap variables example](terraform/bootstrap/terraform.tfvars.example)
    to its ignored counterpart. Supply the account ID and existing OIDC provider
    ARN. Initialize Terraform, review a saved plan, and apply the bootstrap.
@@ -44,8 +44,14 @@ and data recovery.
    | `OPTIMIZED_TERRAFORM_ROLE_ARN` | Optimized apply role |
 
 6. Dispatch `optimized-infrastructure` from `main`. `plan` previews changes;
-   `apply` saves a plan and publishes its summary, then waits for approval
-   before applying that exact plan.
+   `apply` saves a plan, publishes its summary, and applies that exact plan.
+   The environments have no required reviewers, so review a `plan` run before
+   dispatching `apply`.
+
+Changing `instance_type` restarts the host and interrupts service. At boot,
+systemd runs the `install-release.sh` installed by the most recent deploy. When a
+resize depends on changes to that script, such as its minimum memory check,
+dispatch `optimized-application` with `deploy` immediately after the apply.
 
 RDS uses `apply_immediately`: inspect pending modifications before every apply.
 The [capacity retry workflow](../../scripts/capacity/README.md) permits only its
@@ -129,6 +135,13 @@ Use the existing authoritative Route 53 zone:
 | --- | --- | --- |
 | `tryindus.ca` | A | Host Elastic IP |
 | `www.tryindus.ca` | CNAME | `tryindus.ca` |
+| `tryindus.ca` | MX | `fwd1.porkbun.com` (10), `fwd2.porkbun.com` (20) |
+| `tryindus.ca` | TXT | `v=spf1 include:_spf.porkbun.com ~all` |
+
+These records are managed directly in Route 53, outside the optimized Terraform.
+Porkbun provides forwarding-only email for the domain; addresses are configured
+in the Porkbun account. `support@tryindus.ca` is published on the privacy page
+and must remain active.
 
 Replace any registrar-forwarding `www` record. Keep ports 80 and 443 reachable
 for HTTPS and certificate renewal. Caddy serves both names and permanently
