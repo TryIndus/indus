@@ -8,7 +8,7 @@ Cognito's verification template accepts one email body and does not expose a sep
 
 ## Current sender
 
-Production uses Cognito's default sender, `no-reply@verificationemail.com`, which needs no SES approval. AWS limits it to about 50 emails a day across signup and password recovery. If a user reports a missing code, have them check spam for that address and request a new code at `/auth`.
+Production uses Cognito's default sender, `no-reply@verificationemail.com`, which needs no SES approval. AWS limits this sender to approximately 50 emails per day across signup and password recovery. For a missing code, check the recipient's spam folder for that address, then request a new code from `/auth`.
 
 ## Enable the branded sender
 

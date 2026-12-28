@@ -45,15 +45,13 @@ and data recovery.
 
 6. Dispatch `optimized-infrastructure` from `main`. `plan` previews changes;
    `apply` saves a plan, publishes its summary, and applies that exact plan.
-   Neither environment has required reviewers, so `apply` does not pause. Read a
-   `plan` run first.
+   The environments have no required reviewers, so review a `plan` run before
+   dispatching `apply`.
 
-Changing `instance_type` stops and starts the host. On boot, systemd runs the
-`install-release.sh` left by the last deploy, not the one in the repository. If
-the change also needs a newer script, such as a lower memory requirement, the
-application stays down until `optimized-application` runs `deploy`. Dispatch
-`deploy` as soon as the apply finishes, even if the infrastructure run's site
-check failed.
+Changing `instance_type` restarts the host and interrupts service. At boot,
+systemd runs the `install-release.sh` installed by the most recent deploy. When a
+resize depends on changes to that script, such as its minimum memory check,
+dispatch `optimized-application` with `deploy` immediately after the apply.
 
 RDS uses `apply_immediately`: inspect pending modifications before every apply.
 The [capacity retry workflow](../../scripts/capacity/README.md) permits only its
@@ -140,10 +138,10 @@ Use the existing authoritative Route 53 zone:
 | `tryindus.ca` | MX | `fwd1.porkbun.com` (10), `fwd2.porkbun.com` (20) |
 | `tryindus.ca` | TXT | `v=spf1 include:_spf.porkbun.com ~all` |
 
-These records are managed in Route 53 directly, not by the optimized Terraform.
-Porkbun forwards mail for `tryindus.ca`, and its forwarding list is edited in the
-Porkbun account. There are no mailboxes or passwords. The privacy page tells
-people to write to `support@tryindus.ca`, so keep that address forwarded.
+These records are managed directly in Route 53, outside the optimized Terraform.
+Porkbun provides forwarding-only email for the domain; addresses are configured
+in the Porkbun account. `support@tryindus.ca` is published on the privacy page
+and must remain active.
 
 Replace any registrar-forwarding `www` record. Keep ports 80 and 443 reachable
 for HTTPS and certificate renewal. Caddy serves both names and permanently
