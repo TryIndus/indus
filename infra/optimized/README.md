@@ -16,10 +16,9 @@ subnet in a second AZ because RDS requires it; it does not create a standby.
 There is no EKS, Aurora, RDS Proxy, MSK, ElastiCache, ALB, CloudFront, or NAT
 gateway.
 
-The host has 2 GiB of memory for the complete multi-process container set. From
-November 28 to December 27, 2026, the 4 GiB host used at most 1.25 GiB in its
-10-minute `sar` readings, including report runs and releases. Move back to
-`t3a.medium` if a process is OOM killed or Sidekiq stops draining its queue.
+The host has 2 GiB of memory for the complete multi-process container set.
+Resize to `t3a.medium` if a process is OOM killed, sustained memory use exceeds
+1.5 GiB, or Sidekiq stops draining its queue.
 
 The host retains an Elastic IP because the production apex record points
 directly to it. There is no separate `optimized.tryindus.ca` hosted zone or

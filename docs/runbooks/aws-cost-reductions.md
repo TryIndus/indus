@@ -1,12 +1,12 @@
-# Low-risk AWS cost reductions
+# AWS cost reductions
 
-The environment module keeps the existing two-node production capacity, private database, backups, authentication, and application images. Infrastructure is applied separately through `Deploy infrastructure`; merging this change does not apply Terraform.
+This runbook covers the main profile under `infra/terraform`. These settings keep the two-node production capacity, private database, backups, authentication, and application images. Changes take effect only when `Deploy infrastructure` applies a reviewed plan.
 
 ## Suspend supplementary monitoring
 
-`enable_supplementary_monitoring` defaults to `false` in production. The flag omits VPC flow logging, PostgreSQL log exports, Performance Insights, CloudWatch alarms, SNS alert delivery, monthly budget notifications, and account cost anomaly alerts. The existing application and VPC flow log groups stay managed with their 14-day retention so applying this change does not delete their retained events. Those events expire under the existing retention policy, and storage charges can continue until then. EKS `audit` and `authenticator` control-plane logs remain enabled as security records. Aurora backups and the core application infrastructure remain enabled. Set the flag to `true` in the environment Terraform configuration to restore supplementary monitoring, then apply a reviewed infrastructure plan.
+`enable_supplementary_monitoring` defaults to `false` in production. The flag omits VPC flow logging, PostgreSQL log exports, Performance Insights, CloudWatch alarms, SNS alert delivery, monthly budget notifications, and account cost anomaly alerts. The existing application and VPC flow log groups stay managed with their 14-day retention so disabling the flag does not delete their retained events. Those events expire under the existing retention policy, and storage charges can continue until then. EKS `audit` and `authenticator` control-plane logs remain enabled as security records. Aurora backups and the core application infrastructure remain enabled. Set the flag to `true` in the environment Terraform configuration to restore supplementary monitoring, then apply a reviewed infrastructure plan.
 
-This change reduces observability and cost notifications. Operators must inspect service health and AWS spend directly while the flag is disabled.
+Disabling the flag reduces observability and cost notifications. Operators must inspect service health and AWS spend directly while the flag is disabled.
 
 ## Logging
 
@@ -22,9 +22,9 @@ EKS retains `audit` and `authenticator` logging by default and omits the verbose
 4. Check database connection capacity at the maximum configured replica counts, including rolling-update overlap and migration jobs. Rails pools are bounded by `RAILS_MAX_THREADS` (default 5) and Rust currently uses at most 10 connections per instance. Check worker concurrency against Rails pools, connection errors, and Aurora's available connection limit. Do not remove the proxy if direct connections cannot fit with operational headroom.
 5. Validate health, authenticated company research, live chart reconnects, favorites, report creation/completion, and background processing. Confirm Aurora connections succeed and proxy client connections have drained to zero after old pods terminate. Keep the proxy available during this observation period.
 6. Set `database_access_mode = "direct"`, update the private Terraform variables, and review a new infrastructure plan. It should remove only proxy-specific resources while retaining direct private access, Aurora, backups, and application infrastructure. Apply the saved reviewed plan using the existing workflow. This is the step that removes the proxy charge.
-7. Re-render the GitOps bootstrap from current Terraform outputs through the existing bootstrap tooling. Its existing `rdsProxyEndpoint` configuration key now accepts the selected database endpoint for compatibility; `DATABASE_URL` remains authoritative.
+7. Re-render the GitOps bootstrap from current Terraform outputs through the existing bootstrap tooling. Its `rdsProxyEndpoint` configuration key accepts the selected database endpoint for compatibility; `DATABASE_URL` remains authoritative.
 
-There is no schema migration or data movement. Based on September 25 billing, removing RDS Proxy avoids about US$86 per 30 days; the actual savings appear only after the resource is removed.
+The cutover involves no schema migration or data movement. RDS Proxy charges stop only after step 6 removes the resource.
 
 ## Rollback
 
@@ -36,4 +36,4 @@ For monitoring rollback, set `enable_supplementary_monitoring = true` in a topic
 
 Run Terraform formatting, backend-free initialization and validation for all three roots, and `terraform -chdir=infra/terraform/environments/production test`. Tests use mocked providers and do not access AWS or state. Run the deployment lifecycle and GitOps renderer tests, Helm lint/render checks, and workflow validation from `.github/workflows/aws-foundation.yml`.
 
-Live production plans and runtime cutover require authenticated AWS access and the private environment configuration. Offline tests validate configuration and cutover modes, not deployed connection capacity. One-node production capacity, NAT replacement, Kafka removal, and database engine changes are deferred.
+Live production plans and runtime cutover require authenticated AWS access and the private environment configuration. Offline tests validate configuration and cutover modes, not deployed connection capacity.
