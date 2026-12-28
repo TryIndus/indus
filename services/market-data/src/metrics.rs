@@ -14,6 +14,7 @@ pub struct Metrics {
     pub upstream_frames: IntCounter,
     pub journal_fanout_rows: IntCounter,
     pub journal_cursor: IntGauge,
+    pub consume_batch_size: Histogram,
     pub consume_persist_duration_seconds: Histogram,
 
     pub ingested: IntCounter,
@@ -88,7 +89,7 @@ impl Metrics {
                 "market_publish_batch_size",
                 "Events in each ingestion batch",
             )
-            .buckets(vec![1.0, 5.0, 10.0, 25.0, 50.0, 100.0]),
+            .buckets(vec![1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0]),
         )?;
         registry.register(Box::new(publish_batch_size.clone()))?;
         let publish_duration_seconds = Histogram::with_opts(
@@ -121,6 +122,16 @@ impl Metrics {
             "Last journal sequence processed for fanout",
         ))?;
         registry.register(Box::new(journal_cursor.clone()))?;
+        let consume_batch_size = Histogram::with_opts(
+            HistogramOpts::new(
+                "market_consume_batch_size",
+                "Kafka records taken together for persistence",
+            )
+            .buckets(vec![
+                1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0,
+            ]),
+        )?;
+        registry.register(Box::new(consume_batch_size.clone()))?;
         let consume_persist_duration_seconds = Histogram::with_opts(
             HistogramOpts::new(
                 "market_consume_persist_duration_seconds",
@@ -140,6 +151,7 @@ impl Metrics {
             upstream_frames,
             journal_fanout_rows,
             journal_cursor,
+            consume_batch_size,
             consume_persist_duration_seconds,
 
             registry,
@@ -181,6 +193,7 @@ mod tests {
         shared.upstream_frames.inc();
         shared.journal_fanout_rows.inc_by(10);
         shared.journal_cursor.set(99);
+        shared.consume_batch_size.observe(100.0);
         shared.consume_persist_duration_seconds.observe(0.02);
         let encoded = metrics.encode().unwrap();
         for expected in [
@@ -192,6 +205,7 @@ mod tests {
             "market_upstream_frames_total 1",
             "market_journal_fanout_rows_total 10",
             "market_journal_cursor 99",
+            "market_consume_batch_size_count 1",
             "market_consume_persist_duration_seconds_count 1",
         ] {
             assert!(encoded.contains(expected), "missing {expected}");

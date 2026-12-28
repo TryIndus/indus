@@ -1,13 +1,19 @@
-use std::{sync::Arc, thread, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use aws_config::Region;
 use aws_msk_iam_sasl_signer::generate_auth_token;
+use futures::FutureExt;
 use rdkafka::{
-    ClientConfig, ClientContext, Message,
+    ClientConfig, ClientContext, Message, Offset, TopicPartitionList,
     client::OAuthToken,
     consumer::{CommitMode, Consumer, ConsumerContext, StreamConsumer},
-    message::{Header, Headers, OwnedHeaders},
+    message::{BorrowedMessage, Header, Headers, OwnedHeaders},
     producer::{FutureProducer, FutureRecord, Producer, ProducerContext},
     util::Timeout,
 };
@@ -15,7 +21,7 @@ use thiserror::Error;
 use tokio::{
     runtime::Handle,
     sync::{Mutex, watch},
-    time,
+    task, time,
 };
 use tracing::{error, info, warn};
 
@@ -26,6 +32,10 @@ use crate::{
     metrics::Metrics,
     persistence::{EventStore, PersistOutcome},
 };
+
+/// Records persisted in one transaction. A crash can replay at most this many stored records, which
+/// are then recorded as duplicates.
+const CONSUME_BATCH: usize = 1000;
 
 #[derive(Clone, Debug)]
 pub struct KafkaRecord {
@@ -48,6 +58,8 @@ pub enum KafkaError {
     Event(String),
     #[error("direct event persistence failed: {0}")]
     Persistence(#[from] crate::persistence::StoreError),
+    #[error("blocking Kafka call failed: {0}")]
+    Task(#[from] task::JoinError),
 }
 
 pub struct KafkaContext {
@@ -189,15 +201,48 @@ impl EventPublisher for KafkaPublisher {
         self.producer
             .begin_transaction()
             .map_err(|error| KafkaError::Transaction(error.to_string()))?;
-        if let Err(error) = self.deliver(events).await {
-            let _ = self
-                .producer
-                .abort_transaction(Timeout::After(Duration::from_secs(5)));
-            return Err(error);
+        let delivered = self.deliver(events).await;
+        let producer = self.producer.clone();
+        // librdkafka blocks the calling thread here, and the service may have only one for async work.
+        task::spawn_blocking(move || match delivered {
+            Ok(()) => commit(&producer),
+            Err(error) => {
+                abort(&producer);
+                Err(error)
+            }
+        })
+        .await?
+    }
+}
+
+fn commit(producer: &FutureProducer<KafkaContext>) -> Result<(), KafkaError> {
+    // Delivery is reported just before librdkafka stops counting the message as in flight. Committing
+    // within that gap makes the flush inside commit_transaction sit out a fixed 100 ms poll.
+    let settled = Instant::now() + Duration::from_millis(50);
+    while producer.in_flight_count() > 0 && Instant::now() < settled {
+        thread::sleep(Duration::from_micros(50));
+    }
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        match producer.commit_transaction(Timeout::After(Duration::from_secs(15))) {
+            Ok(()) => return Ok(()),
+            // A commit that timed out is still running and is resumed by calling it again.
+            Err(rdkafka::error::KafkaError::Transaction(error))
+                if error.is_retriable() && attempts < 3 => {}
+            Err(error) => {
+                // Without an abort the next begin_transaction is refused. If the commit did reach
+                // the broker, the retried batch is recorded as duplicates.
+                abort(producer);
+                return Err(KafkaError::Transaction(error.to_string()));
+            }
         }
-        self.producer
-            .commit_transaction(Timeout::After(Duration::from_secs(15)))
-            .map_err(|error| KafkaError::Transaction(error.to_string()))
+    }
+}
+
+fn abort(producer: &FutureProducer<KafkaContext>) {
+    if let Err(error) = producer.abort_transaction(Timeout::After(Duration::from_secs(5))) {
+        warn!(%error, "Kafka transaction could not be aborted");
     }
 }
 
@@ -215,62 +260,182 @@ pub async fn run_consumer<S: EventStore + 'static>(
         .set("enable.auto.offset.store", "false")
         .set("auto.offset.reset", "earliest")
         .set("isolation.level", "read_committed")
+        // A fetch that arrives while a transaction is committing can miss it and wait this long.
+        .set("fetch.wait.max.ms", "50")
         .set("session.timeout.ms", "10000");
-    let consumer: StreamConsumer<KafkaContext> =
-        client.create_with_context(KafkaContext::new(config.aws_region.as_deref()))?;
+    let consumer: Arc<StreamConsumer<KafkaContext>> =
+        Arc::new(client.create_with_context(KafkaContext::new(config.aws_region.as_deref()))?);
     consumer.subscribe(&[BARS_TOPIC, QUOTES_TOPIC])?;
     health.set_kafka_ready(true);
     info!(group_id = config.group_id, "Kafka consumer started");
 
     loop {
-        tokio::select! {
+        let first = tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() { break; }
+                continue;
             }
-            received = consumer.recv() => match received {
-                Ok(message) => {
-                    let record = KafkaRecord {
-                        topic: message.topic().to_owned(),
-                        payload: message.payload().unwrap_or_default().to_vec(),
-                        event_id: header_value(message.headers(), "event_id"),
-                        partition: message.partition(),
-                        offset: message.offset(),
-                    };
-                    loop {
-                        let timer = metrics.consume_persist_duration_seconds.start_timer();
-                        let outcome = store.persist(&record).await;
-                        timer.observe_duration();
-                        match outcome {
-                            Ok(PersistOutcome::Stored) => { metrics.persisted.inc(); break; }
-                            Ok(PersistOutcome::Duplicate) => { metrics.duplicates.inc(); break; }
-                            Ok(PersistOutcome::Rejected) => { metrics.rejected.inc(); break; }
-                            Err(error) => {
-                                error!(%error, topic = record.topic, partition = record.partition, offset = record.offset, "persistence failed; offset is not committed");
-                                tokio::select! {
-                                    _ = time::sleep(Duration::from_secs(1)) => {},
-                                    changed = shutdown.changed() => {
-                                        if changed.is_err() || *shutdown.borrow() {
-                                            health.set_kafka_ready(false);
-                                            return Ok(());
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    consumer.commit_message(&message, CommitMode::Sync)?;
-                }
-                Err(error) => {
-                    warn!(%error, "Kafka receive failed");
-                    health.set_kafka_ready(false);
-                    time::sleep(Duration::from_millis(500)).await;
-                    health.set_kafka_ready(true);
-                }
+            received = consumer.recv() => received,
+        };
+        let (records, failure) = drain_ready(&consumer, first);
+        if !records.is_empty() {
+            metrics.consume_batch_size.observe(records.len() as f64);
+            if !store_and_commit(&consumer, store.as_ref(), &metrics, &records, &mut shutdown)
+                .await?
+            {
+                break;
             }
+        }
+        if let Some(error) = failure {
+            warn!(%error, "Kafka receive failed");
+            health.set_kafka_ready(false);
+            time::sleep(Duration::from_millis(500)).await;
+            health.set_kafka_ready(true);
         }
     }
     health.set_kafka_ready(false);
     Ok(())
+}
+
+/// Takes the records librdkafka already holds, up to the batch limit, without waiting for more.
+fn drain_ready<'a>(
+    consumer: &'a StreamConsumer<KafkaContext>,
+    first: Result<BorrowedMessage<'a>, rdkafka::error::KafkaError>,
+) -> (Vec<KafkaRecord>, Option<rdkafka::error::KafkaError>) {
+    let mut records = Vec::new();
+    let mut next = Some(first);
+    while let Some(received) = next {
+        match received {
+            Ok(message) => records.push(KafkaRecord {
+                topic: message.topic().to_owned(),
+                payload: message.payload().unwrap_or_default().to_vec(),
+                event_id: header_value(message.headers(), "event_id"),
+                partition: message.partition(),
+                offset: message.offset(),
+            }),
+            // Records received before the error must still be stored.
+            Err(error) => return (records, Some(error)),
+        }
+        next = if records.len() < CONSUME_BATCH {
+            consumer.recv().now_or_never()
+        } else {
+            None
+        };
+    }
+    (records, None)
+}
+
+/// Stores every record, then commits their offsets. Returns false when shutdown interrupted the
+/// work, in which case the uncommitted records are delivered again.
+async fn store_and_commit<S: EventStore>(
+    consumer: &Arc<StreamConsumer<KafkaContext>>,
+    store: &S,
+    metrics: &Metrics,
+    records: &[KafkaRecord],
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<bool, KafkaError> {
+    loop {
+        let timer = metrics.consume_persist_duration_seconds.start_timer();
+        let outcome = store.persist_batch(records).await;
+        timer.observe_duration();
+        match outcome {
+            Ok(outcomes) => {
+                for outcome in outcomes {
+                    count(metrics, outcome);
+                }
+                commit_offsets(consumer, records).await?;
+                return Ok(true);
+            }
+            Err(error) if error.is_unreachable() => {
+                error!(%error, count = records.len(), "batch persistence failed; offsets are not committed");
+                if stopped_while_waiting(shutdown).await {
+                    return Ok(false);
+                }
+            }
+            // One invalid event fails the whole batch. Persisting individually stores the valid
+            // events ahead of it and reports the event that is at fault.
+            Err(error) => {
+                warn!(%error, count = records.len(), "batch was refused; persisting records individually");
+                break;
+            }
+        }
+    }
+    for record in records {
+        if !persist_until_stored(store, metrics, record, shutdown).await {
+            return Ok(false);
+        }
+        commit_offsets(consumer, std::slice::from_ref(record)).await?;
+    }
+    Ok(true)
+}
+
+/// Retries every second until the record is stored. Returns false when shutdown came first.
+async fn persist_until_stored<S: EventStore>(
+    store: &S,
+    metrics: &Metrics,
+    record: &KafkaRecord,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    loop {
+        let timer = metrics.consume_persist_duration_seconds.start_timer();
+        let outcome = store.persist(record).await;
+        timer.observe_duration();
+        match outcome {
+            Ok(outcome) => {
+                count(metrics, outcome);
+                return true;
+            }
+            Err(error) => {
+                error!(%error, topic = record.topic, partition = record.partition, offset = record.offset, "persistence failed; offset is not committed");
+                if stopped_while_waiting(shutdown).await {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+async fn stopped_while_waiting(shutdown: &mut watch::Receiver<bool>) -> bool {
+    tokio::select! {
+        _ = time::sleep(Duration::from_secs(1)) => false,
+        changed = shutdown.changed() => changed.is_err() || *shutdown.borrow(),
+    }
+}
+
+fn count(metrics: &Metrics, outcome: PersistOutcome) {
+    match outcome {
+        PersistOutcome::Stored => metrics.persisted.inc(),
+        PersistOutcome::Duplicate => metrics.duplicates.inc(),
+        PersistOutcome::Rejected => metrics.rejected.inc(),
+    }
+}
+
+/// Call this only when every record in `records` is durable.
+async fn commit_offsets(
+    consumer: &Arc<StreamConsumer<KafkaContext>>,
+    records: &[KafkaRecord],
+) -> Result<(), KafkaError> {
+    let offsets = next_offsets(records)?;
+    let consumer = consumer.clone();
+    // The synchronous commit blocks its thread until the broker answers.
+    task::spawn_blocking(move || consumer.commit(&offsets, CommitMode::Sync)).await??;
+    Ok(())
+}
+
+/// The position after the last record of each partition.
+fn next_offsets(records: &[KafkaRecord]) -> Result<TopicPartitionList, KafkaError> {
+    let mut next = HashMap::<(&str, i32), i64>::new();
+    for record in records {
+        let offset = next
+            .entry((record.topic.as_str(), record.partition))
+            .or_default();
+        *offset = (*offset).max(record.offset + 1);
+    }
+    let mut offsets = TopicPartitionList::with_capacity(next.len());
+    for ((topic, partition), offset) in next {
+        offsets.add_partition_offset(topic, partition, Offset::Offset(offset))?;
+    }
+    Ok(offsets)
 }
 
 fn base_config(config: &KafkaConfig) -> ClientConfig {
@@ -335,6 +500,33 @@ mod tests {
         assert_eq!(client.get("ssl.ca.location"), Some("/etc/ssl/certs/ca.pem"));
         assert_eq!(client.get("sasl.username"), None);
         assert_eq!(client.get("sasl.password"), None);
+    }
+
+    #[test]
+    fn commits_the_position_after_the_last_record_of_each_partition() {
+        let record = |topic: &str, partition, offset| KafkaRecord {
+            topic: topic.into(),
+            payload: Vec::new(),
+            event_id: None,
+            partition,
+            offset,
+        };
+        let offsets = next_offsets(&[
+            record(QUOTES_TOPIC, 0, 41),
+            record(BARS_TOPIC, 0, 7),
+            record(QUOTES_TOPIC, 0, 43),
+            record(QUOTES_TOPIC, 1, 0),
+        ])
+        .unwrap();
+        assert_eq!(offsets.count(), 3);
+        for (topic, partition, expected) in
+            [(QUOTES_TOPIC, 0, 44), (BARS_TOPIC, 0, 8), (QUOTES_TOPIC, 1, 1)]
+        {
+            assert_eq!(
+                offsets.find_partition(topic, partition).unwrap().offset(),
+                Offset::Offset(expected)
+            );
+        }
     }
 
     #[test]

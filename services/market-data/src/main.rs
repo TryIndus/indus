@@ -10,7 +10,7 @@ use indus_market_data::{
     metrics::Metrics,
     persistence::PostgresStore,
     provider,
-    streaming::{StreamHub, StreamLimits},
+    streaming::{FANOUT_YIELD, StreamHub, StreamLimits},
 };
 use tokio::{
     signal,
@@ -20,6 +20,14 @@ use tokio::{
 };
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
+
+/// Normalized events held while a batch is being published. A full queue pauses the provider reader.
+const INGEST_QUEUE: usize = 1024;
+/// A batch waits up to `BATCH_LINGER` to reach `BATCH_TARGET`, and takes up to `BATCH_MAX` events
+/// when they are already queued, so a backlog is cleared in fewer transactions.
+const BATCH_TARGET: usize = 100;
+const BATCH_MAX: usize = 500;
+const BATCH_LINGER: Duration = Duration::from_millis(10);
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -70,7 +78,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let (event_tx, mut event_rx) = mpsc::channel(config.stream.buffer_capacity.max(1));
+    let (event_tx, mut event_rx) = mpsc::channel(INGEST_QUEUE);
     metrics
         .ingest_queue_capacity
         .set(event_rx.max_capacity() as i64);
@@ -145,10 +153,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             let mut batch = vec![first];
-            let deadline = time::Instant::now() + Duration::from_millis(10);
-            while batch.len() < 100 {
-                match time::timeout_at(deadline, event_rx.recv()).await {
-                    Ok(Some(event)) => batch.push(event),
+            let deadline = time::Instant::now() + BATCH_LINGER;
+            while batch.len() < BATCH_TARGET {
+                let room = BATCH_MAX - batch.len();
+                match time::timeout_at(deadline, event_rx.recv_many(&mut batch, room)).await {
+                    Ok(received) if received > 0 => {}
                     _ => break,
                 }
             }
@@ -177,10 +186,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             pipeline_metrics.published.inc_by(batch.len() as u64);
             if !direct_transport {
-                for event in batch {
+                for (index, event) in batch.into_iter().enumerate() {
                     match event.live_event() {
                         Ok(event) => pipeline_hub.publish(event),
                         Err(error) => warn!(%error, "acknowledged event could not be fanned out"),
+                    }
+                    if (index + 1) % FANOUT_YIELD == 0 {
+                        tokio::task::yield_now().await;
                     }
                 }
             }

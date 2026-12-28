@@ -10,7 +10,7 @@ use crate::{
     kafka::{EventPublisher, KafkaError},
     metrics::Metrics,
     persistence::{PersistOutcome, PostgresStore, StoreError},
-    streaming::StreamHub,
+    streaming::{FANOUT_YIELD, StreamHub},
 };
 
 const JOURNAL_PAGE: usize = 1000;
@@ -45,9 +45,7 @@ impl EventPublisher for PostgresPublisher {
                 return Ok(());
             }
             // The database was not reached or did not answer, so the caller retries the batch.
-            Err(StoreError::Database(error)) if error.as_database_error().is_none() => {
-                return Err(StoreError::Database(error).into());
-            }
+            Err(error) if error.is_unreachable() => return Err(error.into()),
             // One invalid event fails the whole batch. Persisting individually keeps the valid
             // events ahead of it and reports the event that is at fault.
             Err(error) => {
@@ -89,7 +87,7 @@ pub async fn run_journal_fanout(
                     // More rows are probably waiting, so read on instead of falling behind.
                     polling.reset_immediately();
                 }
-                for (sequence, topic, payload) in rows {
+                for (index, (sequence, topic, payload)) in rows.into_iter().enumerate() {
                     match NormalizedEvent::decode(&topic, &payload).and_then(|event| event.live_event()) {
                         Ok(event) => hub.publish(event),
                         Err(error) => warn!(%error, sequence, "persisted market event could not be fanned out"),
@@ -97,6 +95,9 @@ pub async fn run_journal_fanout(
                     cursor = sequence;
                     metrics.journal_fanout_rows.inc();
                     metrics.journal_cursor.set(cursor);
+                    if (index + 1) % FANOUT_YIELD == 0 {
+                        tokio::task::yield_now().await;
+                    }
                 }
                 health.set_kafka_ready(true);
             }

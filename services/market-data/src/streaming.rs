@@ -9,6 +9,10 @@ use tokio::sync::broadcast;
 
 use crate::{event::LiveEvent, metrics::Metrics};
 
+/// Publishers yield after this many events. It is below the default subscriber buffer, so a large
+/// batch for one symbol does not overrun subscribers that were given no chance to read.
+pub const FANOUT_YIELD: usize = 64;
+
 #[derive(Debug)]
 pub struct StreamHub {
     feeds: Mutex<HashMap<String, SymbolFeed>>,
