@@ -177,7 +177,9 @@ async fn direct_batches_store_every_field_once_and_keep_arrival_order() {
     let single = unique_events("single");
     let mut batch = unique_events("batch");
     if let NormalizedEvent::Quote(quote) = &mut batch[1] {
-        quote.conditions = vec!["R".into(), "a \"b\", {c}".into(), "R".into()];
+        quote.conditions = ["R", "a \"b\", {c}", "back\\slash", "", "NULL", "R"]
+            .map(String::from)
+            .to_vec();
     }
     // The first event was stored earlier, and the last repeats one from the same batch.
     store.persist_direct(&single[0]).await.unwrap();
@@ -210,7 +212,7 @@ async fn direct_batches_store_every_field_once_and_keep_arrival_order() {
     let mut batched = row(&pool, "quotes", &batch[1]).await;
     assert_eq!(
         batched["conditions"],
-        serde_json::json!(["R", "a \"b\", {c}", "R"])
+        serde_json::json!(["R", "a \"b\", {c}", "back\\slash", "", "NULL", "R"])
     );
     batched["conditions"] = serde_json::json!(["R"]);
     assert_eq!(batched, row(&pool, "quotes", &single[1]).await);
@@ -242,6 +244,217 @@ async fn an_invalid_event_does_not_block_valid_events_ahead_of_it() {
     assert!(store.has_consumed_event(id(&events[0])).await.unwrap());
     assert!(!store.has_consumed_event(id(&events[1])).await.unwrap());
     assert!(!store.has_consumed_event(id(&events[2])).await.unwrap());
+}
+
+#[tokio::test]
+async fn kafka_batches_match_single_records_and_isolate_malformed_ones() {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("skipping PostgreSQL integration test: TEST_DATABASE_URL is unset");
+        return;
+    };
+    let store = PostgresStore::connect(&database_url).await.unwrap();
+    let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
+    let base = unused_offsets();
+    let single = unique_events("kafka-single");
+    let batch = unique_events("kafka-batch");
+    for (index, event) in single.iter().enumerate() {
+        let outcome = store.persist(&record(event, base + index as i64)).await;
+        assert_eq!(outcome.unwrap(), PersistOutcome::Stored);
+    }
+    let mut bad_version = with_id(&batch[0], "bad-version");
+    bad_version.envelope_mut().schema_version = 999;
+    let mut bad_id = batch[0].clone();
+    bad_id.envelope_mut().event_id = "not-a-uuid".into();
+    let mut undecodable = record(&batch[0], base + 13);
+    undecodable.payload = vec![0xff; 8];
+
+    let records = [
+        record(&batch[0], base + 10),
+        record(&bad_version, base + 11),
+        record(&bad_id, base + 12),
+        undecodable,
+        record(&batch[1], base + 14),
+        record(&batch[0], base + 15),
+        record(&single[0], base + 16),
+    ];
+    use PersistOutcome::{Duplicate, Rejected, Stored};
+    assert_eq!(
+        store.persist_batch(&records).await.unwrap(),
+        [Stored, Rejected, Rejected, Rejected, Stored, Duplicate, Duplicate]
+    );
+    for (table, index) in [("bars", 0), ("quotes", 1)] {
+        assert_eq!(
+            row(&pool, table, &batch[index]).await,
+            row(&pool, table, &single[index]).await
+        );
+    }
+    let position = sqlx::query_as::<_, (i32, i64)>(
+        "SELECT partition_id, offset_id FROM market_data.consumed_events WHERE event_id = $1",
+    )
+    .bind(id(&batch[0]))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(position, (records[0].partition, base + 10));
+
+    // A crash after the database commit delivers the same records again.
+    assert_eq!(
+        store.persist_batch(&records).await.unwrap(),
+        [Duplicate, Rejected, Rejected, Rejected, Duplicate, Duplicate, Duplicate]
+    );
+    let rejected = sqlx::query_as::<_, (i64, Vec<u8>)>(
+        "SELECT offset_id, payload FROM market_data.rejected_events \
+         WHERE partition_id = $1 AND offset_id BETWEEN $2 AND $3 ORDER BY offset_id",
+    )
+    .bind(records[0].partition)
+    .bind(base)
+    .bind(base + 20)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let expected = records[1..4]
+        .iter()
+        .map(|record| (record.offset, record.payload.clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(rejected, expected);
+}
+
+#[tokio::test]
+async fn a_refused_kafka_batch_stores_nothing_and_is_not_mistaken_for_an_outage() {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("skipping PostgreSQL integration test: TEST_DATABASE_URL is unset");
+        return;
+    };
+    let store = PostgresStore::connect(&database_url).await.unwrap();
+    let base = unused_offsets();
+    let mut events = unique_events("kafka-refused");
+    let used = unique_events("kafka-used-position").remove(0);
+    store.persist(&record(&used, base)).await.unwrap();
+
+    // A different event at a recorded position must stay an error, not become a silent skip.
+    let reused = store
+        .persist_batch(&[record(&events[0], base)])
+        .await
+        .unwrap_err();
+    assert!(!reused.is_unreachable());
+    assert!(store.persist(&record(&events[0], base)).await.is_err());
+
+    if let NormalizedEvent::Quote(quote) = &mut events[1] {
+        quote.bid_price = "2".into();
+        quote.ask_price = "1".into();
+    }
+    let crossed = store
+        .persist_batch(&[
+            record(&events[0], base + 1),
+            record(&events[1], base + 2),
+        ])
+        .await
+        .unwrap_err();
+    assert!(!crossed.is_unreachable());
+    assert!(!store.has_consumed_event(id(&events[0])).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_populated_database_upgrades_and_still_recognizes_earlier_events() {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("skipping PostgreSQL integration test: TEST_DATABASE_URL is unset");
+        return;
+    };
+    let admin = sqlx::PgPool::connect(&database_url).await.unwrap();
+    let name = format!("market_upgrade_{}", unused_offsets());
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let mut url = url::Url::parse(&database_url).unwrap();
+    url.set_path(&name);
+
+    let pool = sqlx::PgPool::connect(url.as_str()).await.unwrap();
+    let mut migrator = sqlx::migrate!();
+    migrator.migrations = migrator
+        .migrations
+        .iter()
+        .filter(|migration| migration.version <= 2)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
+    migrator.run(&pool).await.unwrap();
+    // Alpaca timestamps carry nanoseconds, which PostgreSQL stores as microseconds.
+    let mut event = unique_events("upgrade").remove(1);
+    event.envelope_mut().occurred_at.as_mut().unwrap().nanos = 123_456_789;
+    let envelope = event.envelope().unwrap();
+    let occurred_at =
+        indus_market_data::event::timestamp(envelope.occurred_at.as_ref(), "occurred_at").unwrap();
+    sqlx::query(
+        "INSERT INTO market_data.consumed_events (event_id, topic, occurred_at) VALUES ($1, $2, $3)",
+    )
+    .bind(id(&event))
+    .bind(event.topic())
+    .bind(occurred_at)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO market_data.direct_event_journal (event_id, topic, payload) VALUES ($1, $2, $3)",
+    )
+    .bind(id(&event))
+    .bind(event.topic())
+    .bind(event.encode())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let store = PostgresStore::connect(url.as_str()).await.unwrap();
+    assert_eq!(
+        store
+            .persist_direct_batch(std::slice::from_ref(&event))
+            .await
+            .unwrap(),
+        [PersistOutcome::Duplicate]
+    );
+    assert_eq!(
+        store.persist_direct(&event).await.unwrap(),
+        PersistOutcome::Duplicate
+    );
+
+    let fresh = with_id(&event, "upgrade-fresh");
+    assert_eq!(
+        store
+            .persist_direct_batch(&[fresh.clone(), fresh.clone()])
+            .await
+            .unwrap(),
+        [PersistOutcome::Stored, PersistOutcome::Duplicate]
+    );
+    // A journal row must keep pointing at a recorded event, and follows it when it expires.
+    let orphan = sqlx::query(
+        "INSERT INTO market_data.direct_event_journal (event_id, topic, payload) VALUES ($1, $2, '')",
+    )
+    .bind(id(&event))
+    .bind(event.topic())
+    .execute(&pool)
+    .await;
+    assert!(orphan.is_err());
+    sqlx::query("DELETE FROM market_data.consumed_events WHERE event_id = $1")
+        .bind(id(&fresh))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let journaled = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM market_data.direct_event_journal WHERE event_id = $1",
+    )
+    .bind(id(&fresh))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(journaled, 0);
+    store.run_retention(30).await.unwrap();
+
+    drop(store);
+    pool.close().await;
+    sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -309,6 +522,14 @@ fn with_id(event: &NormalizedEvent, label: &str) -> NormalizedEvent {
     event.envelope_mut().event_id =
         uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, unique.as_bytes()).to_string();
     event
+}
+
+/// Kafka offsets that no other test and no earlier run on this database has used.
+fn unused_offsets() -> i64 {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    elapsed.as_nanos() as i64
 }
 
 fn id(event: &NormalizedEvent) -> uuid::Uuid {
