@@ -130,6 +130,31 @@ RSpec.describe "security and failure boundaries", type: :request do
     expect((first.fetch("items") + second.fetch("items")).pluck("symbol")).to contain_exactly("AAPL", "MSFT", "NVDA")
   end
 
+  it "lists reports newest first across pages, including records created at the same instant" do
+    user = User.create!(issuer: claims.fetch("iss"), external_subject: claims.fetch("sub"),
+      email: claims.fetch("email"), display_name: "Boundary")
+    now = Time.utc(2026, 1, 2, 3, 4, 5.123456r)
+    # Ids run against creation order, so sorting by id alone would fail.
+    { "AAPL" => [ 9, now - 1.day ], "MSFT" => [ 1, now ], "NVDA" => [ 2, now ], "AMD" => [ 0, now + 0.000001r ] }
+      .each do |symbol, (digit, created_at)|
+        user.reports.create!(id: "#{digit}0000000-0000-4000-8000-000000000000", symbol: symbol,
+          title: "#{symbol} report", created_at: created_at)
+      end
+
+    symbols = []
+    cursor = nil
+    4.times do
+      get "/v1/reports", params: { page_size: 1, cursor: cursor }.compact, headers: auth
+      expect(response).to have_http_status(:ok)
+      body = JSON.parse(response.body)
+      symbols.concat(body.fetch("items").pluck("symbol"))
+      cursor = body.fetch("next_cursor")
+    end
+
+    expect(symbols).to eq(%w[AMD NVDA MSFT AAPL])
+    expect(cursor).to be_nil
+  end
+
   it "allows a corrected request to reuse a key rolled back by validation" do
     post "/v1/reports", params: { symbol: "bad symbol" }, headers: write_headers
     expect(response).to have_http_status(:unprocessable_content)

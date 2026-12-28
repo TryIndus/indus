@@ -284,10 +284,14 @@ RSpec.describe "OpenAPI product boundaries", type: :request do
     end
   end
 
-  it "rejects a cursor that is not a canonical UUID" do
-    malformed = Base64.urlsafe_encode64("------------------------------------", padding: false)
-    get "/v1/favorites?cursor=#{malformed}", headers: auth
-    expect(response).to have_http_status(:bad_request)
+  it "rejects malformed cursors" do
+    id = "00000000-0000-4000-8000-000000000000"
+    [ ",", id, "------------------------------------", "2026-01-02T03:04:05.000000Z,not-a-uuid",
+      "2026-13-45T03:04:05.000000Z,#{id}", "yesterday,#{id}" ].each do |value|
+      malformed = Base64.urlsafe_encode64(value, padding: false)
+      get "/v1/favorites?cursor=#{malformed}", headers: auth
+      expect(response).to have_http_status(:bad_request), "accepted #{value.inspect}"
+    end
   end
 
   it "carries bounded report focus into the durable outbox event" do
