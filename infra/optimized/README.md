@@ -27,11 +27,13 @@ endpoint. If branded Cognito email is enabled later, supply the existing
 `tryindus.ca` hosted-zone ID through `branded_email_zone_id`; do not create a
 second hosted zone.
 
-Bootstrap starts with local state because it creates the backend bucket. After
-an operator has reviewed and applied it, migrate bootstrap state to the bucket
-using a reviewed `terraform init -migrate-state`; configure the environment
-backend from `environment/backend.hcl.example`. Keep all real backend and
-variable files ignored.
+Bootstrap and environment state are stored in the bucket that bootstrap creates.
+Configure each from its `backend.hcl.example` and run `terraform init
+-backend-config=backend.hcl`. A new account has no bucket yet, so create an
+ignored `backend_override.tf` in `bootstrap` containing
+`terraform { backend "local" {} }`, apply, delete the override, and run
+`terraform init -migrate-state -backend-config=backend.hcl`. Keep all real
+backend and variable files ignored.
 
 See [the optimized AWS runbook](./RUNBOOK.md) for
 provisioning, release, recovery, and cost details.
