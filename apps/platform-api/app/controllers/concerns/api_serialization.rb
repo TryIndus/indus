@@ -13,23 +13,27 @@ module ApiSerialization
     ActionController::Parameters.new(payload).permit!
   end
 
+  # Newest first; the id breaks ties between records created at the same instant.
   def page(scope)
     size = Integer(params.fetch(:page_size, 25), exception: false)
     raise ActionController::BadRequest, "page_size must be between 1 and 100" unless size&.between?(1, 100)
 
-    scope = scope.where("id > ?", decode_cursor(params[:cursor])) if params[:cursor].present?
-    records = scope.order(:id).limit(size + 1).to_a
-    next_cursor = records.length > size ? encode_cursor(records[size - 1].id) : nil
+    scope = scope.where("(created_at, id) < (?, ?)", *decode_cursor(params[:cursor])) if params[:cursor].present?
+    records = scope.order(created_at: :desc, id: :desc).limit(size + 1).to_a
+    next_cursor = records.length > size ? encode_cursor(records[size - 1]) : nil
     { records: records.first(size), next_cursor: next_cursor }
   end
 
-  def encode_cursor(id) = Base64.urlsafe_encode64(id.to_s, padding: false)
+  def encode_cursor(record)
+    Base64.urlsafe_encode64("#{record.created_at.utc.iso8601(6)},#{record.id}", padding: false)
+  end
 
   def decode_cursor(cursor)
-    decoded = Base64.urlsafe_decode64(cursor.to_s)
-    raise ArgumentError unless decoded.match?(/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/)
+    created_at, id = Base64.urlsafe_decode64(cursor.to_s).split(",", 2)
+    raise ArgumentError unless created_at&.match?(/\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z\z/)
+    raise ArgumentError unless id&.match?(/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/)
 
-    decoded
+    [ Time.iso8601(created_at), id ]
   rescue ArgumentError
     raise ActionController::BadRequest, "invalid cursor"
   end
