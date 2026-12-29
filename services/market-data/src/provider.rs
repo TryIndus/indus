@@ -13,7 +13,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{info, warn};
 
 use crate::{
-    config::AlpacaConfig,
+    config::{AlpacaConfig, FeedLimits},
     event::{
         AssetClass, MarketBarEvent, MarketQuoteEvent, NormalizedEvent, envelope, minute_end,
         to_timestamp,
@@ -29,6 +29,13 @@ pub enum FeedKind {
 }
 
 impl FeedKind {
+    pub(crate) fn bit(self) -> u8 {
+        match self {
+            Self::Equity => 1,
+            Self::Crypto => 2,
+        }
+    }
+
     fn asset_class(self) -> AssetClass {
         match self {
             Self::Equity => AssetClass::Equity,
@@ -49,18 +56,63 @@ pub enum ProviderError {
     Symbol(String),
     #[error("provider connection failed: {0}")]
     Connection(String),
+    #[error("provider refused the feed with code {code}: {message}")]
+    Refused { code: u64, message: String },
 }
 
+/// What one provider frame contained.
+#[derive(Debug, Default)]
+struct Frame {
+    events: Vec<NormalizedEvent>,
+    /// Events that could not be read, which does not make the others in the frame unusable.
+    malformed: Vec<ProviderError>,
+    subscribed: bool,
+}
+
+/// Returns the market events of a frame, or the first error in it.
 pub fn parse_message(payload: &str, feed: FeedKind) -> Result<Vec<NormalizedEvent>, ProviderError> {
+    let frame = parse_frame(payload, feed)?;
+    match frame.malformed.into_iter().next() {
+        Some(error) => Err(error),
+        None => Ok(frame.events),
+    }
+}
+
+/// Fails when the frame is not JSON or the provider reports an error, which ends the connection.
+fn parse_frame(payload: &str, feed: FeedKind) -> Result<Frame, ProviderError> {
     let messages: Vec<Value> = serde_json::from_str(payload)?;
-    messages
-        .iter()
-        .filter_map(|message| match message.get("T").and_then(Value::as_str) {
-            Some("b") => Some(parse_bar(message, feed)),
-            Some("q") => Some(parse_quote(message, feed)),
-            _ => None,
-        })
-        .collect()
+    let mut frame = Frame::default();
+    for message in &messages {
+        let event = match message.get("T").and_then(Value::as_str) {
+            Some("b") => parse_bar(message, feed),
+            Some("q") => parse_quote(message, feed),
+            Some("subscription") => {
+                frame.subscribed = true;
+                continue;
+            }
+            Some("error") => return Err(refusal(message)),
+            _ => continue,
+        };
+        match event {
+            Ok(event) => frame.events.push(event),
+            Err(error) => frame.malformed.push(error),
+        }
+    }
+    Ok(frame)
+}
+
+fn refusal(message: &Value) -> ProviderError {
+    let reason = message
+        .get("msg")
+        .and_then(Value::as_str)
+        .unwrap_or("no reason given");
+    ProviderError::Refused {
+        code: message
+            .get("code")
+            .and_then(Value::as_u64)
+            .unwrap_or_default(),
+        message: reason.chars().take(200).collect(),
+    }
 }
 
 fn parse_bar(value: &Value, feed: FeedKind) -> Result<NormalizedEvent, ProviderError> {
@@ -137,7 +189,6 @@ pub async fn run(
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), ProviderError> {
     if !config.enabled {
-        health.set_upstream_required(false);
         return Ok(());
     }
 
@@ -160,9 +211,11 @@ pub async fn run(
 
     let mut tasks = Vec::new();
     if !equities.is_empty() {
+        health.require_feed(FeedKind::Equity);
         tasks.push(tokio::spawn(run_feed(
             config.stock_ws_url,
             FeedKind::Equity,
+            config.limits,
             equities,
             key.clone(),
             secret.clone(),
@@ -173,9 +226,11 @@ pub async fn run(
         )));
     }
     if !crypto.is_empty() {
+        health.require_feed(FeedKind::Crypto);
         tasks.push(tokio::spawn(run_feed(
             config.crypto_ws_url,
             FeedKind::Crypto,
+            config.limits,
             crypto,
             key,
             secret,
@@ -186,10 +241,12 @@ pub async fn run(
         )));
     }
 
-    for task in tasks {
+    // Waiting for both together means that either one failing is noticed at once.
+    futures::future::try_join_all(tasks.into_iter().map(|task| async move {
         task.await
-            .map_err(|error| ProviderError::Connection(error.to_string()))??;
-    }
+            .map_err(|error| ProviderError::Connection(error.to_string()))?
+    }))
+    .await?;
     Ok(())
 }
 
@@ -197,6 +254,7 @@ pub async fn run(
 async fn run_feed(
     url: String,
     feed: FeedKind,
+    limits: FeedLimits,
     symbols: Vec<String>,
     key: String,
     secret: String,
@@ -213,6 +271,7 @@ async fn run_feed(
         match connect_and_consume(
             &url,
             feed,
+            limits,
             &symbols,
             &key,
             &secret,
@@ -227,7 +286,11 @@ async fn run_feed(
             Ok(()) => warn!(?feed, "upstream disconnected"),
             Err(error) => warn!(?feed, %error, "upstream feed failed"),
         }
-        health.set_upstream_connected(false);
+        if health.feed_connected(feed) {
+            // This connection worked, so the next failure is a new one.
+            attempt = 0;
+        }
+        health.set_feed_connected(feed, false);
         metrics.upstream_reconnects.inc();
         attempt = attempt.saturating_add(1).min(6);
         let base_ms = 250_u64.saturating_mul(1_u64 << attempt);
@@ -245,6 +308,7 @@ async fn run_feed(
 async fn connect_and_consume(
     url: &str,
     feed: FeedKind,
+    limits: FeedLimits,
     symbols: &[String],
     key: &str,
     secret: &str,
@@ -253,28 +317,25 @@ async fn connect_and_consume(
     metrics: &Metrics,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), ProviderError> {
-    let (mut socket, _) = connect_async(url)
+    let deadline = time::Instant::now() + limits.subscribe;
+    let (mut socket, _) = time::timeout_at(deadline, connect_async(url))
         .await
-        .map_err(|error| ProviderError::Connection(error.to_string()))?;
-    socket
-        .send(Message::Text(
-            serde_json::json!({"action":"auth","key":key,"secret":secret})
-                .to_string()
-                .into(),
-        ))
-        .await
-        .map_err(|error| ProviderError::Connection(error.to_string()))?;
-    socket
-        .send(Message::Text(
-            serde_json::json!({"action":"subscribe","bars":symbols,"quotes":symbols})
-                .to_string()
-                .into(),
-        ))
-        .await
-        .map_err(|error| ProviderError::Connection(error.to_string()))?;
-    health.set_upstream_connected(true);
-    info!(?feed, symbols = symbols.len(), "upstream connected");
+        .map_err(|_| ProviderError::Connection("timed out while connecting".into()))?
+        .map_err(connection_error)?;
+    for request in [
+        serde_json::json!({"action":"auth","key":key,"secret":secret}),
+        serde_json::json!({"action":"subscribe","bars":symbols,"quotes":symbols}),
+    ] {
+        socket
+            .send(Message::Text(request.to_string().into()))
+            .await
+            .map_err(connection_error)?;
+    }
 
+    let mut subscribed = false;
+    let mut last_frame = time::Instant::now();
+    let mut ping = time::interval_at(last_frame + limits.ping_interval, limits.ping_interval);
+    ping.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             changed = shutdown.changed() => {
@@ -283,23 +344,51 @@ async fn connect_and_consume(
                     return Ok(());
                 }
             }
-            incoming = socket.next() => match incoming {
-                Some(Ok(Message::Text(payload))) => {
-                    metrics.upstream_frames.inc();
-                    for event in parse_message(&payload, feed)? {
-                        tx.send(event).await.map_err(|_| ProviderError::Connection("ingestion pipeline closed".into()))?;
+            _ = time::sleep_until(deadline), if !subscribed => {
+                return Err(ProviderError::Connection("subscription was not confirmed in time".into()));
+            }
+            _ = ping.tick() => {
+                // A connection can die without being closed. Reading from it then waits forever.
+                if last_frame.elapsed() > limits.silence {
+                    return Err(ProviderError::Connection("no reply from the provider".into()));
+                }
+                socket.send(Message::Ping(Default::default())).await.map_err(connection_error)?;
+            }
+            incoming = socket.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(payload))) => {
+                        metrics.upstream_frames.inc();
+                        let frame = parse_frame(&payload, feed)?;
+                        if frame.subscribed {
+                            subscribed = true;
+                            health.set_feed_connected(feed, true);
+                            info!(?feed, symbols = symbols.len(), "upstream subscribed");
+                        }
+                        for error in frame.malformed {
+                            metrics.malformed.inc();
+                            warn!(?feed, %error, "malformed provider event skipped");
+                        }
+                        for event in frame.events {
+                            tx.send(event).await.map_err(|_| ProviderError::Connection("ingestion pipeline closed".into()))?;
+                            health.record_upstream_event();
+                        }
                     }
-                    health.record_upstream_event();
+                    Some(Ok(Message::Ping(payload))) => {
+                        socket.send(Message::Pong(payload)).await.map_err(connection_error)?;
+                    }
+                    Some(Ok(Message::Close(_))) | None => return Ok(()),
+                    Some(Err(error)) => return Err(connection_error(error)),
+                    _ => {}
                 }
-                Some(Ok(Message::Ping(payload))) => {
-                    socket.send(Message::Pong(payload)).await.map_err(|error| ProviderError::Connection(error.to_string()))?;
-                }
-                Some(Ok(Message::Close(_))) | None => return Ok(()),
-                Some(Err(error)) => return Err(ProviderError::Connection(error.to_string())),
-                _ => {}
+                // Taken after the events are queued, because a full queue stops reading, not the provider.
+                last_frame = time::Instant::now();
             }
         }
     }
+}
+
+fn connection_error(error: tokio_tungstenite::tungstenite::Error) -> ProviderError {
+    ProviderError::Connection(error.to_string())
 }
 
 pub fn normalize_symbol(value: &str) -> Result<String, ProviderError> {
@@ -392,6 +481,40 @@ mod tests {
             parse_message(invalid_number, FeedKind::Equity),
             Err(ProviderError::Invalid("bp"))
         ));
+    }
+
+    #[test]
+    fn a_malformed_event_does_not_discard_the_rest_of_its_frame() {
+        let quote = |bid: &str| {
+            format!(
+                r#"{{"T":"q","S":"AAPL","t":"2026-08-05T12:00:00Z","bp":{bid},"ap":2,"bs":1,"as":1}}"#
+            )
+        };
+        let payload = format!("[{},{},{}]", quote("1"), quote("{}"), quote("1.5"));
+        let frame = parse_frame(&payload, FeedKind::Equity).unwrap();
+        assert_eq!(frame.events.len(), 2);
+        assert!(matches!(
+            frame.malformed[..],
+            [ProviderError::Invalid("bp")]
+        ));
+        assert!(!frame.subscribed);
+    }
+
+    #[test]
+    fn provider_errors_and_subscriptions_are_recognized() {
+        let refused = parse_frame(
+            r#"[{"T":"error","code":406,"msg":"connection limit exceeded"}]"#,
+            FeedKind::Equity,
+        );
+        assert!(matches!(
+            refused,
+            Err(ProviderError::Refused { code: 406, message }) if message == "connection limit exceeded"
+        ));
+        let confirmed = parse_frame(
+            r#"[{"T":"subscription","quotes":["AAPL"],"bars":["AAPL"]}]"#,
+            FeedKind::Equity,
+        );
+        assert!(confirmed.unwrap().subscribed);
     }
 
     #[test]

@@ -1,5 +1,6 @@
-use std::{sync::Arc, time::Duration};
+use std::{pin::pin, sync::Arc, time::Duration};
 
+use chrono::Utc;
 use indus_market_data::{
     auth::JwtAuthenticator,
     config::{Config, EventTransport},
@@ -28,6 +29,8 @@ const INGEST_QUEUE: usize = 1024;
 const BATCH_TARGET: usize = 100;
 const BATCH_MAX: usize = 500;
 const BATCH_LINGER: Duration = Duration::from_millis(10);
+/// Less than the time the container is given to stop.
+const SHUTDOWN_LIMIT: Duration = Duration::from_secs(20);
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -40,11 +43,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let metrics = Metrics::new()?;
     let health = Arc::new(ServiceHealth::default());
     health.set_postgres_transport(config.event_transport == EventTransport::Postgres);
-    health.set_upstream_required(config.alpaca.enabled);
 
     let store = Arc::new(PostgresStore::connect(&config.database_url).await?);
     store.ping().await?;
-    store.run_retention(config.retention_days).await?;
+    // Events still have a default partition to go to, so this must not keep live prices down.
+    if let Err(error) = store.ensure_partitions().await {
+        warn!(%error, "partition maintenance failed");
+    }
+    // The age continues across restarts, so a service that keeps restarting still raises the alarm.
+    let last_stored = store.last_stored_at().await?.unwrap_or_else(Utc::now);
+    metrics.last_stored.set(last_stored.timestamp());
     health.set_database_ready(true);
     let publisher: Arc<dyn EventPublisher> = match config.event_transport {
         EventTransport::Kafka => Arc::new(KafkaPublisher::new(
@@ -66,6 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.stream.max_global,
         metrics.clone(),
     );
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let state = AppState {
         authenticator,
         hub: hub.clone(),
@@ -73,16 +82,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         health: health.clone(),
         metrics: metrics.clone(),
         heartbeat: config.stream.heartbeat,
+        shutdown: shutdown_rx.clone(),
     };
     let app = router(state, &config.allowed_origins)?;
     let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (event_tx, mut event_rx) = mpsc::channel(INGEST_QUEUE);
     metrics
         .ingest_queue_capacity
         .set(event_rx.max_capacity() as i64);
-    let mut tasks = JoinSet::new();
+    let mut tasks: JoinSet<Result<(), provider::ProviderError>> = JoinSet::new();
 
     tasks.spawn(provider::run(
         config.alpaca.clone(),
@@ -193,49 +202,99 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let maintenance_store = store.clone();
-    let maintenance_health = health.clone();
-    let retention_days = config.retention_days;
-    let mut maintenance_shutdown = shutdown_rx.clone();
+    let measurement_store = store.clone();
+    let measurement_health = health.clone();
+    let mut measurement_shutdown = shutdown_rx.clone();
     tasks.spawn(async move {
         let mut measurements = time::interval(Duration::from_secs(60));
-        let mut retention = time::interval(Duration::from_secs(24 * 60 * 60));
         loop {
             tokio::select! {
-                changed = maintenance_shutdown.changed() => {
-                    if changed.is_err() || *maintenance_shutdown.borrow() { return Ok(()); }
+                changed = measurement_shutdown.changed() => {
+                    if changed.is_err() || *measurement_shutdown.borrow() { return Ok(()); }
                 }
                 _ = measurements.tick() => {
-                    if let Err(error) = maintenance_store.record_feed_measurement(
-                        maintenance_health.upstream_connected(),
-                        maintenance_health.last_upstream_event(),
+                    if let Err(error) = measurement_store.record_feed_measurement(
+                        measurement_health.upstream_connected(),
+                        measurement_health.last_upstream_event(),
                     ).await {
                         warn!(%error, "feed measurement persistence failed");
-                    }
-                }
-                _ = retention.tick() => {
-                    if let Err(error) = maintenance_store.run_retention(retention_days).await {
-                        warn!(%error, "retention maintenance failed");
                     }
                 }
             }
         }
     });
 
+    let retention_days = config.retention_days;
+    let mut retention_shutdown = shutdown_rx.clone();
+    tasks.spawn(async move {
+        let mut retention = time::interval(Duration::from_secs(24 * 60 * 60));
+        let expire = async {
+            loop {
+                retention.tick().await;
+                if let Err(error) = store.run_retention(retention_days).await {
+                    warn!(%error, "retention maintenance failed");
+                }
+            }
+        };
+        tokio::select! {
+            // Expiry works in small steps, so stopping between them loses nothing.
+            () = stopped(&mut retention_shutdown) => Ok(()),
+            () = expire => Ok(()),
+        }
+    });
+
+    let mut server_shutdown = shutdown_rx.clone();
+    let mut server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move { stopped(&mut server_shutdown).await })
+            .await
+    });
     info!(address = %config.bind_addr, "market-data service ready");
-    let server = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal());
-    let server_result = server.await;
+
+    let mut stop = pin!(shutdown_signal());
+    // Requests would still be answered after a background task died, but no price would arrive
+    // again. Exiting lets the supervisor start a working process.
+    let failure = loop {
+        tokio::select! {
+            _ = &mut stop => break None,
+            result = &mut server => break Some(format!("HTTP server stopped: {result:?}")),
+            Some(result) = tasks.join_next() => match result {
+                // Without ingestion the provider and the pipeline have nothing to do.
+                Ok(Ok(())) if !config.alpaca.enabled => {}
+                result => break Some(format!("background task stopped: {result:?}")),
+            },
+        }
+    };
+
     health.mark_shutting_down();
     let _ = shutdown_tx.send(true);
+    let drained = time::timeout(SHUTDOWN_LIMIT, async {
+        while let Some(result) = tasks.join_next().await {
+            if !matches!(result, Ok(Ok(()))) {
+                warn!(?result, "background task did not stop cleanly");
+            }
+        }
+        if !server.is_finished() {
+            let _ = (&mut server).await;
+        }
+    })
+    .await;
+    if drained.is_err() {
+        warn!("shutdown did not finish in time");
+    }
     health.set_database_ready(false);
     health.set_kafka_ready(false);
-    while let Ok(Some(result)) = time::timeout(Duration::from_secs(10), tasks.join_next()).await {
-        if let Err(error) = result {
-            warn!(%error, "background task did not stop cleanly");
+    match failure {
+        Some(failure) => {
+            error!(failure, "market-data service failed");
+            Err(failure.into())
         }
+        None => Ok(()),
     }
-    server_result?;
-    Ok(())
+}
+
+async fn stopped(shutdown: &mut watch::Receiver<bool>) {
+    let _ = shutdown.wait_for(|stop| *stop).await;
 }
 
 async fn shutdown_signal() {

@@ -1,9 +1,10 @@
-use std::{borrow::Cow, collections::HashSet};
+use std::{borrow::Cow, collections::HashSet, future::Future, time::Duration};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 use thiserror::Error;
+use tracing::info;
 use uuid::Uuid;
 
 use crate::{
@@ -33,17 +34,42 @@ pub enum StoreError {
     Event(#[from] EventError),
     #[error("event ID is invalid")]
     EventId,
+    #[error("database did not answer in time")]
+    Timeout,
 }
 
 impl StoreError {
     /// True when the database did not answer, so the same work can succeed later unchanged.
     pub fn is_unreachable(&self) -> bool {
-        matches!(self, Self::Database(error) if error.as_database_error().is_none())
+        match self {
+            Self::Database(error) => error.as_database_error().is_none(),
+            Self::Timeout => true,
+            _ => false,
+        }
     }
 }
 
 const JOURNAL_LOCK: &str =
     "SELECT pg_advisory_xact_lock(hashtext('market_data.direct_event_journal'))";
+
+/// A connection can die without being closed, and a query on it then waits forever. This is longer
+/// than any statement is allowed to run in production.
+const ANSWER_LIMIT: Duration = Duration::from_secs(45);
+
+async fn answered<T>(
+    work: impl Future<Output = Result<T, StoreError>>,
+) -> Result<T, StoreError> {
+    tokio::time::timeout(ANSWER_LIMIT, work)
+        .await
+        .unwrap_or(Err(StoreError::Timeout))
+}
+
+/// Raw quotes are kept no longer than this, in their table and in the journal that repeats them.
+const RAW_QUOTE_DAYS: u32 = 30;
+/// Rows removed by one statement. A whole day of events in one statement outlasts the database's
+/// statement timeout, so it would fail every day while the tables keep growing.
+const EXPIRY_BATCH: u64 = 5_000;
+const EXPIRY_PAUSE: Duration = Duration::from_millis(50);
 
 /// The longest reason `market_data.rejected_events` accepts.
 const MAX_REASON: usize = 500;
@@ -139,7 +165,7 @@ impl PostgresStore {
         let pool = PgPoolOptions::new()
             .min_connections(1)
             .max_connections(10)
-            .acquire_timeout(std::time::Duration::from_secs(5))
+            .acquire_timeout(Duration::from_secs(5))
             .connect(database_url)
             .await?;
         sqlx::migrate!().run(&pool).await?;
@@ -162,21 +188,135 @@ impl PostgresStore {
         Ok(exists)
     }
 
+    /// Creates the partitions for the coming months. Rows without one go to the default partition.
+    pub async fn ensure_partitions(&self) -> Result<(), StoreError> {
+        answered(async {
+            sqlx::query("SELECT market_data.ensure_monthly_partitions(2)")
+                .execute(&self.pool)
+                .await?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Removes expired data. It works in small steps beside ingestion, and one that fails leaves
+    /// the rest for the next run.
     pub async fn run_retention(&self, retention_days: u32) -> Result<(), StoreError> {
-        sqlx::query("SELECT market_data.ensure_monthly_partitions(2)")
-            .execute(&self.pool)
+        self.ensure_partitions().await?;
+        let raw_quote_days = retention_days.min(RAW_QUOTE_DAYS);
+        for (table, column, days) in [
+            ("bars", "window_start", retention_days),
+            ("quotes", "observed_at", raw_quote_days),
+            ("feed_measurements", "measured_at", retention_days),
+        ] {
+            self.drop_expired_partitions(table, days).await?;
+            // The default partition is normally empty, so this reads almost nothing.
+            answered(async {
+                sqlx::query(&format!(
+                    "DELETE FROM market_data.{table}_default \
+                     WHERE {column} < now() - make_interval(days => $1)"
+                ))
+                .bind(interval_days(days))
+                .execute(&self.pool)
+                .await?;
+                Ok(())
+            })
             .await?;
-        sqlx::query("SELECT market_data.apply_retention($1)")
-            .bind(i32::try_from(retention_days).unwrap_or(i32::MAX))
-            .execute(&self.pool)
+        }
+        self.expire(
+            "DELETE FROM market_data.direct_event_journal WHERE sequence IN ( \
+               SELECT sequence FROM market_data.direct_event_journal \
+               WHERE recorded_at < now() - make_interval(days => $1) \
+               ORDER BY recorded_at LIMIT $2)",
+            raw_quote_days,
+        )
+        .await?;
+        // Identities outlast the data they protect from being stored twice.
+        self.expire(
+            "DELETE FROM market_data.consumed_events WHERE (occurred_at, event_id) IN ( \
+               SELECT occurred_at, event_id FROM market_data.consumed_events \
+               WHERE occurred_at < now() - make_interval(days => $1) \
+                 AND consumed_at < now() - make_interval(days => $1) \
+               ORDER BY occurred_at, event_id LIMIT $2)",
+            retention_days.saturating_add(7),
+        )
+        .await?;
+        self.expire(
+            "DELETE FROM market_data.rejected_events WHERE id IN ( \
+               SELECT id FROM market_data.rejected_events \
+               WHERE rejected_at < now() - make_interval(days => $1) \
+               ORDER BY id LIMIT $2)",
+            retention_days,
+        )
+        .await
+    }
+
+    /// Runs a batched deletion until nothing expired is left. The statement must compare with
+    /// `now()`: `clock_timestamp()` cannot bound an index scan, so the last batch would read it all.
+    async fn expire(&self, statement: &str, days: u32) -> Result<(), StoreError> {
+        loop {
+            let removed = answered(async {
+                Ok(sqlx::query(statement)
+                    .bind(interval_days(days))
+                    .bind(EXPIRY_BATCH as i64)
+                    .execute(&self.pool)
+                    .await?
+                    .rows_affected())
+            })
             .await?;
-        sqlx::query("DELETE FROM market_data.direct_event_journal WHERE recorded_at < clock_timestamp() - make_interval(days => $1)")
-            .bind(i32::try_from(retention_days).unwrap_or(i32::MAX))
-            .execute(&self.pool).await?;
-        sqlx::query("DELETE FROM market_data.rejected_events WHERE rejected_at < clock_timestamp() - make_interval(days => $1)")
-            .bind(i32::try_from(retention_days).unwrap_or(i32::MAX))
-            .execute(&self.pool).await?;
-        Ok(())
+            if removed < EXPIRY_BATCH {
+                return Ok(());
+            }
+            tokio::time::sleep(EXPIRY_PAUSE).await;
+        }
+    }
+
+    /// Drops the monthly partitions that hold only expired rows, which is immediate at any size.
+    async fn drop_expired_partitions(&self, table: &str, days: u32) -> Result<(), StoreError> {
+        answered(async {
+            // CASE keeps PostgreSQL from reading a date out of the default partition's name.
+            let expired = sqlx::query_scalar::<_, String>(
+                "SELECT child.relname::text FROM pg_inherits \
+                 JOIN pg_class child ON child.oid = inhrelid \
+                 WHERE inhparent = ('market_data.' || $1)::regclass \
+                   AND CASE WHEN child.relname ~ '^[a-z_]+_[0-9]{4}_[0-9]{2}$' \
+                     THEN to_date(right(child.relname::text, 7), 'YYYY_MM') + interval '1 month' \
+                       <= clock_timestamp() - make_interval(days => $2) \
+                     ELSE false END \
+                 ORDER BY 1",
+            )
+            .bind(table)
+            .bind(interval_days(days))
+            .fetch_all(&self.pool)
+            .await?;
+            for partition in expired {
+                let mut transaction = self.pool.begin().await?;
+                // Dropping waits for running writes, and new ones wait behind it.
+                sqlx::query("SET LOCAL lock_timeout = '5s'")
+                    .execute(&mut *transaction)
+                    .await?;
+                sqlx::query(&format!("DROP TABLE market_data.{partition}"))
+                    .execute(&mut *transaction)
+                    .await?;
+                transaction.commit().await?;
+                info!(partition, "expired partition dropped");
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// When the newest event was stored, so a restart does not make old prices look new.
+    pub async fn last_stored_at(&self) -> Result<Option<DateTime<Utc>>, StoreError> {
+        answered(async {
+            Ok(sqlx::query_scalar::<_, DateTime<Utc>>(
+                "SELECT consumed_at FROM market_data.consumed_events \
+                 ORDER BY occurred_at DESC LIMIT 1",
+            )
+            .fetch_optional(&self.pool)
+            .await?)
+        })
+        .await
     }
 
     /// Persists one event, or records it as rejected when it can never be stored.
@@ -184,7 +324,7 @@ impl PostgresStore {
         &self,
         event: &NormalizedEvent,
     ) -> Result<PersistOutcome, StoreError> {
-        self.persist_source(&Source::direct(event), true).await
+        answered(self.persist_source(&Source::direct(event), true)).await
     }
 
     /// Persists a batch in one transaction, returning one outcome per event in input order.
@@ -195,7 +335,7 @@ impl PostgresStore {
         events: &[NormalizedEvent],
     ) -> Result<Vec<PersistOutcome>, StoreError> {
         let sources = events.iter().map(Source::direct).collect::<Vec<_>>();
-        self.persist_sources(&sources, true).await
+        answered(self.persist_sources(&sources, true)).await
     }
 
     async fn persist_source(
@@ -304,10 +444,16 @@ impl PostgresStore {
         sequence: i64,
         limit: i64,
     ) -> Result<Vec<(i64, String, Vec<u8>)>, StoreError> {
-        Ok(sqlx::query_as::<_, (i64, String, Vec<u8>)>(
-            "SELECT sequence, topic, payload FROM market_data.direct_event_journal WHERE sequence > $1 ORDER BY sequence LIMIT $2",
-        )
-        .bind(sequence).bind(limit).fetch_all(&self.pool).await?)
+        answered(async {
+            Ok(sqlx::query_as::<_, (i64, String, Vec<u8>)>(
+                "SELECT sequence, topic, payload FROM market_data.direct_event_journal WHERE sequence > $1 ORDER BY sequence LIMIT $2",
+            )
+            .bind(sequence)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?)
+        })
+        .await
     }
 
     pub async fn record_feed_measurement(
@@ -315,15 +461,18 @@ impl PostgresStore {
         connected: bool,
         last_event_epoch: Option<i64>,
     ) -> Result<(), StoreError> {
-        sqlx::query(
-            "INSERT INTO market_data.feed_measurements (measured_at, connected, last_event_at) \
-             VALUES (clock_timestamp(), $1, to_timestamp($2))",
-        )
-        .bind(connected)
-        .bind(last_event_epoch.map(|value| value as f64))
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        answered(async {
+            sqlx::query(
+                "INSERT INTO market_data.feed_measurements (measured_at, connected, last_event_at) \
+                 VALUES (clock_timestamp(), $1, to_timestamp($2))",
+            )
+            .bind(connected)
+            .bind(last_event_epoch.map(|value| value as f64))
+            .execute(&self.pool)
+            .await?;
+            Ok(())
+        })
+        .await
     }
 
     async fn persist_prepared(
@@ -456,7 +605,7 @@ fn rejection(error: &StoreError) -> Option<String> {
             (code.starts_with("22") || code == "23514")
                 .then(|| error.message().chars().take(MAX_REASON).collect())
         }
-        StoreError::Migration(_) => None,
+        StoreError::Migration(_) | StoreError::Timeout => None,
     }
 }
 
@@ -472,7 +621,7 @@ fn is_below(first: &str, second: &str) -> bool {
 #[async_trait]
 impl EventStore for PostgresStore {
     async fn persist(&self, record: &KafkaRecord) -> Result<PersistOutcome, StoreError> {
-        self.persist_source(&Source::kafka(record), false).await
+        answered(self.persist_source(&Source::kafka(record), false)).await
     }
 
     async fn persist_batch(
@@ -480,8 +629,12 @@ impl EventStore for PostgresStore {
         records: &[KafkaRecord],
     ) -> Result<Vec<PersistOutcome>, StoreError> {
         let sources = records.iter().map(Source::kafka).collect::<Vec<_>>();
-        self.persist_sources(&sources, false).await
+        answered(self.persist_sources(&sources, false)).await
     }
+}
+
+fn interval_days(days: u32) -> i32 {
+    i32::try_from(days).unwrap_or(i32::MAX)
 }
 
 fn asset_name(value: i32) -> &'static str {

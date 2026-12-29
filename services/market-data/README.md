@@ -7,7 +7,7 @@ The Rust service owns provider ingestion, normalized Kafka events, historical ma
 | Interface | Purpose |
 |---|---|
 | `GET /health/live` | Process liveness and shutdown state |
-| `GET /health/ready` | PostgreSQL, Kafka, and configured upstream readiness |
+| `GET /health/ready` | PostgreSQL and event transport readiness; also reports the provider feeds |
 | `GET /metrics` | Prometheus text exposition |
 | `GET /v1/streams/{symbol}` | Bearer-authenticated SSE bars and quotes |
 | `market.bars.v1` | Versioned protobuf bar events |

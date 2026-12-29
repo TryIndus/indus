@@ -63,10 +63,12 @@ if [[ $MDLOAD_TRANSPORT == kafka ]]; then
 fi
 "${compose[@]}" up -d market-data
 for ((attempt=0; attempt<90; attempt++)); do
-  if curl -fsS http://127.0.0.1:28081/health/ready >/dev/null; then break; fi
+  # Readiness does not wait for the feeds, and events sent before they subscribe are lost.
+  if curl -fsS http://127.0.0.1:28081/health/ready | jq -e '.upstream == "ready"' >/dev/null; then break; fi
   sleep 1
 done
 curl -fsS http://127.0.0.1:28081/health/ready > "$MDLOAD_RUN_DIR/ready.json"
+jq -e '.upstream == "ready"' "$MDLOAD_RUN_DIR/ready.json" >/dev/null
 "${compose[@]}" up -d observer collector
 if [[ ${MDLOAD_SLOW_OBSERVER:-false} == true ]]; then
   "${compose[@]}" run -d --rm --name indus-mdload-slow-observer mdload slow-observer

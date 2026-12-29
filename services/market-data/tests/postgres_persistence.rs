@@ -556,6 +556,80 @@ async fn a_populated_database_upgrades_and_still_recognizes_earlier_events() {
 }
 
 #[tokio::test]
+async fn retention_removes_only_expired_rows_and_works_through_a_backlog() {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("skipping PostgreSQL integration test: TEST_DATABASE_URL is unset");
+        return;
+    };
+    // Expiry covers whole tables, so it runs on a database that no other test uses.
+    let admin = sqlx::PgPool::connect(&database_url).await.unwrap();
+    let name = format!("retention_{}", std::process::id());
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let mut url = url::Url::parse(&database_url).unwrap();
+    url.set_path(&name);
+    let store = PostgresStore::connect(url.as_str()).await.unwrap();
+    let pool = sqlx::PgPool::connect(url.as_str()).await.unwrap();
+    assert_eq!(store.last_stored_at().await.unwrap(), None);
+
+    // More expired rows than one statement removes, and one recent row in every table.
+    sqlx::raw_sql(
+        "CREATE TABLE market_data.quotes_2020_01 PARTITION OF market_data.quotes
+           FOR VALUES FROM ('2020-01-01') TO ('2020-02-01');
+         INSERT INTO market_data.quotes (event_id, symbol, asset_class, observed_at, bid_price,
+             ask_price, bid_size, ask_size, provider_sequence, occurred_at)
+           SELECT gen_random_uuid(), 'AAPL', 'equity', ts, 1, 2, 1, 1, 0, ts
+           FROM unnest(ARRAY['2020-01-15', '2019-01-15', now()::text]::timestamptz[]) AS ts;
+         INSERT INTO market_data.consumed_events (event_id, topic, occurred_at, consumed_at)
+           SELECT gen_random_uuid(), 'market.quotes.v1', ts, ts
+           FROM generate_series(1, 12000) AS n,
+             LATERAL (SELECT now() - interval '200 days' + n * interval '1 second' AS ts) AS times;
+         INSERT INTO market_data.consumed_events (event_id, topic, occurred_at)
+           VALUES (gen_random_uuid(), 'market.quotes.v1', now());
+         INSERT INTO market_data.direct_event_journal (event_id, occurred_at, topic, payload, recorded_at)
+           SELECT event_id, occurred_at, topic, '', consumed_at FROM market_data.consumed_events;
+         INSERT INTO market_data.rejected_events (event_id, topic, reason, payload, rejected_at)
+           VALUES ('old', 'market.quotes.v1', 'test', '', now() - interval '200 days'),
+                  ('new', 'market.quotes.v1', 'test', '', now());",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    store.run_retention(90).await.unwrap();
+
+    for table in [
+        "quotes",
+        "consumed_events",
+        "direct_event_journal",
+        "rejected_events",
+    ] {
+        let left = sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) FROM market_data.{table}"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, 1, "{table}");
+    }
+    let expired_partition =
+        sqlx::query_scalar::<_, bool>("SELECT to_regclass('market_data.quotes_2020_01') IS NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(expired_partition);
+    assert!(store.last_stored_at().await.unwrap().is_some());
+    store.run_retention(90).await.unwrap();
+
+    drop(store);
+    pool.close().await;
+    sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn journal_fanout_reads_a_backlog_without_waiting_between_pages() {
     let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
         eprintln!("skipping PostgreSQL integration test: TEST_DATABASE_URL is unset");

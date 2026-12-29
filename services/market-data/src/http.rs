@@ -8,7 +8,10 @@ use axum::{
     routing::get,
 };
 use serde::Serialize;
-use tokio::{sync::broadcast, time};
+use tokio::{
+    sync::{broadcast, watch},
+    time,
+};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 
@@ -28,6 +31,7 @@ pub struct AppState {
     pub health: Arc<ServiceHealth>,
     pub metrics: Metrics,
     pub heartbeat: std::time::Duration,
+    pub shutdown: watch::Receiver<bool>,
 }
 
 pub fn router(state: AppState, allowed_origins: &[String]) -> Result<Router, http::Error> {
@@ -80,6 +84,10 @@ async fn readiness(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn metrics(State(state): State<AppState>) -> Response {
+    state
+        .metrics
+        .feeds_disconnected
+        .set(i64::from(state.health.disconnected_feeds()));
     match state.metrics.encode() {
         Ok(body) => (
             StatusCode::OK,
@@ -127,6 +135,7 @@ async fn stream(
     let hub = state.hub.clone();
     let metrics = state.metrics.clone();
     let heartbeat_duration = state.heartbeat;
+    let mut shutdown = state.shutdown.clone();
     let event_stream = async_stream::stream! {
         let _lease = lease;
         if subscription.replay_gap {
@@ -140,6 +149,11 @@ async fn stream(
         heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
+                // An open stream would hold up shutdown until the process is killed with events
+                // still queued. The client reconnects to the next instance.
+                Ok(()) = shutdown.changed() => {
+                    if *shutdown.borrow() { break; }
+                }
                 _ = heartbeat.tick() => {
                     if hub.is_stale(&symbol) {
                         yield Ok(json_event("stale", serde_json::json!({"symbol":symbol,"reason":"provider_timeout"})));
@@ -397,6 +411,31 @@ mod tests {
         assert_eq!(response.headers().get(header::RETRY_AFTER).unwrap(), "5");
     }
 
+    #[tokio::test]
+    async fn open_streams_end_at_shutdown() {
+        let metrics = Metrics::new().unwrap();
+        let limits = StreamLimits::new(2, 10, metrics.clone());
+        let (stop, shutdown) = watch::channel(false);
+        let response = router_with_shutdown(true, metrics, limits, shutdown)
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/streams/AAPL")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = tokio::spawn(axum::body::to_bytes(response.into_body(), 1024));
+        tokio::task::yield_now().await;
+        assert!(!body.is_finished());
+        stop.send(true).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), body)
+            .await
+            .expect("the stream should end")
+            .unwrap()
+            .unwrap();
+    }
+
     fn test_router(authorized: bool) -> Router {
         let metrics = Metrics::new().unwrap();
         let limits = StreamLimits::new(2, 10, metrics.clone());
@@ -408,6 +447,15 @@ mod tests {
         metrics: Metrics,
         limits: Arc<StreamLimits>,
     ) -> Router {
+        router_with_shutdown(authorized, metrics, limits, watch::channel(false).1)
+    }
+
+    fn router_with_shutdown(
+        authorized: bool,
+        metrics: Metrics,
+        limits: Arc<StreamLimits>,
+        shutdown: watch::Receiver<bool>,
+    ) -> Router {
         let state = AppState {
             authenticator: Arc::new(StubAuth(authorized)),
             hub: Arc::new(StreamHub::new(4, 4, std::time::Duration::from_secs(30))),
@@ -415,6 +463,7 @@ mod tests {
             health: Arc::new(ServiceHealth::default()),
             metrics,
             heartbeat: std::time::Duration::from_secs(15),
+            shutdown,
         };
         router(state, &["http://localhost".into()]).unwrap()
     }
