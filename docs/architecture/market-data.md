@@ -4,7 +4,7 @@
 
 `services/market-data` is the concurrency-sensitive boundary between Alpaca, Kafka, market-data PostgreSQL tables, and browser SSE connections.
 
-Alpaca equity and crypto WebSockets are separate upstream connections. Both adapters normalize captured provider payloads into `MarketBarEvent` and `MarketQuoteEvent` protobuf messages. Decimal values remain strings in the event contract and become bounded PostgreSQL numeric values only at persistence. Stock and slash-delimited crypto symbols share one validation rule.
+Alpaca equity and crypto WebSockets are separate upstream connections, and each one's state is tracked separately. A feed counts as connected only after Alpaca confirms its subscription. An error message from Alpaca, such as a refused sign-in or too many connections, ends the connection and is retried with a growing delay. Because a feed can legitimately be quiet for hours, the service pings every 20 seconds and replaces a connection that has sent nothing for 90 seconds. A malformed event is counted and skipped without losing the others in its frame. Both adapters normalize captured provider payloads into `MarketBarEvent` and `MarketQuoteEvent` protobuf messages. Decimal values remain strings in the event contract and become bounded PostgreSQL numeric values only at persistence. Stock and slash-delimited crypto symbols share one validation rule.
 
 ## Delivery and ordering
 
@@ -18,7 +18,7 @@ This is intentionally at-least-once across Kafka and PostgreSQL. A crash after t
 
 The checked-in optimized runtime and production GitOps configuration select `EVENT_TRANSPORT=postgres`; live configuration is verified separately through the deployment runbook. Kafka on MSK remains a supported alternative (`EVENT_TRANSPORT=kafka`). PostgreSQL transport commits the same normalized stock and crypto events directly to `consumed_events`, a bar or quote, and `direct_event_journal`. Each bounded batch is one PostgreSQL transaction with one statement per table, and journal sequences follow arrival order. If the database refuses a batch because an event in it is invalid, the service persists that batch one event at a time, so every valid event is stored and the invalid one is set aside in `rejected_events`. Direct rows, including rejected ones, have no Kafka partition or offset. A transaction advisory lock serializes journal commits so polling pods cannot skip an earlier uncommitted sequence. Every pod polls the bounded journal every 250 ms, reads again at once after a full page of 1,000 rows, and fans committed events into its local SSE hub; the journal also seeds the replay buffer after restart. Duplicate event IDs do not create a second row or SSE event. Provider backpressure remains bounded and database failure retains the current batch for retry.
 
-An event is set aside only when storing it can never succeed: it cannot be decoded, its ask price is below its bid price (a quote with a bid but no ask arrives with an ask of zero), or the database reports invalid data or a failed check constraint. A quote set aside this way is not journaled, so with PostgreSQL transport it does not reach live streams. Every other failure, including a lost connection or a reused Kafka offset, is retried and holds later events back.
+An event is set aside only when storing it can never succeed: it cannot be decoded, its ask price is below its bid price (a quote with a bid but no ask arrives with an ask of zero), or the database reports invalid data or a failed check constraint. A quote set aside this way is not journaled, so with PostgreSQL transport it does not reach live streams. Every other failure, including a lost connection or a reused Kafka offset, is retried and holds later events back. A database that does not answer within 45 seconds counts as a lost connection.
 
 ## Storage and retention
 
@@ -28,7 +28,7 @@ Every index on event data leads with time, or with symbol and time. Event IDs ar
 
 The market-data writer owns its schema, while public schema and object privileges are revoked.
 
-Retention runs at startup and daily. Bars, feed measurements, and rejected events follow `MARKET_RETENTION_DAYS`; raw quotes are capped at 30 days. Consumed event identities remain seven days longer to protect the replay boundary. Archive required production data to S3 before shortening retention or dropping a partition.
+Retention runs in the background at startup and daily, and its failure never stops ingestion. Bars, feed measurements, and rejected events follow `MARKET_RETENTION_DAYS`; raw quotes, including their copies in the journal, are capped at 30 days. Bars, quotes, and feed measurements expire by dropping a monthly partition once every row in it has expired, so they can stay up to a month longer. Other tables expire in batches of 5,000 rows, because a statement that removes a whole day outlasts the production database's 30-second statement timeout. Consumed event identities remain seven days longer to protect the replay boundary. Archive required production data to S3 before shortening retention or dropping a partition.
 
 ## Streaming and authentication
 
@@ -40,7 +40,11 @@ Concurrent streams are limited per subject and globally. Leases are released whe
 
 The librdkafka context supports MSK Serverless IAM through SASL/OAUTHBEARER. Tokens come from the AWS default credential chain, including EKS workload identity, and refresh without a long-lived Kafka username or password. Runtime configuration supplies `KAFKA_SECURITY_PROTOCOL=SASL_SSL`, `KAFKA_SASL_MECHANISM=OAUTHBEARER`, `AWS_REGION`, broker addresses, and least-privilege `kafka-cluster` permissions.
 
-Structured JSON logs carry event, topic, partition, offset, and correlation metadata without tokens or provider payloads. Prometheus counters cover ingestion, publication, persistence, duplicates, rejections, stream gaps, reconnects, and active streams. Liveness changes during shutdown; readiness reflects required dependency connections. Feed age remains a per-stream signal because an open market connection can legitimately be quiet outside active windows.
+Structured JSON logs carry event, topic, partition, offset, and correlation metadata without tokens or provider payloads. Prometheus counters cover ingestion, publication, persistence, duplicates, rejections, stream gaps, reconnects, and active streams. Liveness changes during shutdown. Readiness requires the database and the event transport; the provider is reported in the response but not required, because without it streams still open and say that prices are stale. Feed age remains a per-stream signal because an open market connection can legitimately be quiet outside active windows.
+
+If a background task ends unexpectedly, the process exits so that its supervisor restarts it, instead of answering requests without receiving prices. At shutdown the service closes open streams, which reconnect elsewhere, and stores the events it has already received.
+
+`market_last_stored_timestamp_seconds` is the time the newest event was stored, and is read from the database at startup so that restarts do not reset it. `market_feeds_disconnected` counts configured feeds without a confirmed subscription. On the optimized host both feed the production alarms described in the [market-data runbook](../runbooks/market-data.md#production-alarms).
 
 ### Pipeline capacity telemetry
 
