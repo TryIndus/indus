@@ -9,5 +9,6 @@ The release agent writes digest-pinned image references to
 values into this directory, this repository, cloud-init, or the Compose file.
 
 Start order is Valkey, one explicit Rails `migrate` job, Rails/worker processes,
-market data migrations and ingestion, then Caddy. `RAILS_SKIP_DB_PREPARE=true`
+then market data and Caddy. Caddy waits for Rails but not for market data to be
+healthy, because the site works without live prices. `RAILS_SKIP_DB_PREPARE=true`
 prevents the Rails web process from racing the one-off migration job.

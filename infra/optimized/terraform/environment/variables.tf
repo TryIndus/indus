@@ -24,8 +24,9 @@ variable "public_domain_name" {
   default = "tryindus.ca"
 }
 variable "alert_email_addresses" {
-  type    = set(string)
-  default = []
+  type        = set(string)
+  description = "Who is told when production stops storing prices or stops answering. Each address must confirm its subscription."
+  default     = []
 }
 variable "instance_type" {
   type    = string
@@ -53,7 +54,7 @@ variable "monthly_budget_usd" {
 }
 variable "enable_supplementary_monitoring" {
   type        = bool
-  description = "Enable optional host metrics, RDS Performance Insights, health checks, alarms, SNS alerts, and budget notifications."
+  description = "Enable optional host metrics, RDS Performance Insights, an external health check, host and database alarms, and budget notifications."
   default     = false
 }
 variable "github_repository" {

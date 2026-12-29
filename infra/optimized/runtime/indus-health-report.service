@@ -1,0 +1,12 @@
+[Unit]
+Description=Report Indus production health to CloudWatch
+After=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/opt/indus-optimized/host.env
+ExecStart=/opt/indus-optimized/report-health.sh
+TimeoutStartSec=50
+# This runs every minute, so only its failures are worth keeping.
+LogLevelMax=warning
+SyslogLevel=warning

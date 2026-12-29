@@ -1,0 +1,9 @@
+[Unit]
+Description=Report Indus production health every minute
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

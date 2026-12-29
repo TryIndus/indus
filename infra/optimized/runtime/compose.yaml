@@ -105,6 +105,8 @@ services:
     environment:
       EVENT_TRANSPORT: postgres
       MARKET_BIND_ADDR: 0.0.0.0:8081
+    # Longer than the service waits to store the events it has already received.
+    stop_grace_period: 30s
     depends_on:
       migrate: { condition: service_completed_successfully }
     healthcheck:
@@ -124,7 +126,8 @@ services:
       - "443:443"
     depends_on:
       platform-api: { condition: service_healthy }
-      market-data: { condition: service_healthy }
+      # The site works without live prices, so their failure must not keep it down.
+      market-data: { condition: service_started }
     volumes:
       - caddy-data:/data
       - caddy-config:/config

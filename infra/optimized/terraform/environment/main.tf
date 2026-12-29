@@ -231,6 +231,7 @@ resource "aws_db_instance" "this" {
   instance_class                = var.database_instance_class
   apply_immediately             = true
   allocated_storage             = var.database_allocated_storage_gib
+  max_allocated_storage         = var.database_allocated_storage_gib * 2
   storage_type                  = "gp3"
   storage_encrypted             = true
   kms_key_id                    = aws_kms_key.data.arn
@@ -441,7 +442,6 @@ resource "aws_eip_association" "host" {
   instance_id   = aws_instance.host.id
 }
 resource "aws_sns_topic" "alerts" {
-  count             = var.enable_supplementary_monitoring ? 1 : 0
   name              = "${local.name}-alerts"
   kms_master_key_id = aws_kms_key.data.arn
   tags              = local.common_tags
@@ -450,7 +450,7 @@ data "aws_iam_policy_document" "alert_publish" {
   statement {
     effect    = "Allow"
     actions   = ["sns:*"]
-    resources = var.enable_supplementary_monitoring ? [aws_sns_topic.alerts[0].arn] : []
+    resources = [aws_sns_topic.alerts.arn]
     principals {
       type        = "AWS"
       identifiers = ["arn:${data.aws_partition.current.partition}:iam::${var.account_id}:root"]
@@ -459,7 +459,7 @@ data "aws_iam_policy_document" "alert_publish" {
   statement {
     effect    = "Allow"
     actions   = ["sns:Publish"]
-    resources = var.enable_supplementary_monitoring ? [aws_sns_topic.alerts[0].arn] : []
+    resources = [aws_sns_topic.alerts.arn]
     principals {
       type        = "Service"
       identifiers = ["events.rds.amazonaws.com", "cloudwatch.amazonaws.com", "budgets.amazonaws.com"]
@@ -472,15 +472,73 @@ data "aws_iam_policy_document" "alert_publish" {
   }
 }
 resource "aws_sns_topic_policy" "alerts" {
-  count  = var.enable_supplementary_monitoring ? 1 : 0
-  arn    = aws_sns_topic.alerts[0].arn
+  arn    = aws_sns_topic.alerts.arn
   policy = data.aws_iam_policy_document.alert_publish.json
 }
 resource "aws_sns_topic_subscription" "alerts" {
-  for_each  = var.enable_supplementary_monitoring ? var.alert_email_addresses : toset([])
-  topic_arn = aws_sns_topic.alerts[0].arn
+  for_each  = var.alert_email_addresses
+  topic_arn = aws_sns_topic.alerts.arn
   protocol  = "email"
   endpoint  = each.value
+}
+check "alert_recipients" {
+  assert {
+    condition     = length(var.alert_email_addresses) > 0
+    error_message = "alert_email_addresses is empty, so nobody is told when an alarm is raised."
+  }
+}
+# Production had stopped storing prices for weeks without anyone noticing, so these alarms do not
+# depend on supplementary monitoring. The host reports every minute; see runtime/report-health.sh.
+resource "aws_iam_role_policy" "host_health_report" {
+  name = "report-production-health"
+  role = aws_iam_role.host.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Action    = ["cloudwatch:PutMetricData"]
+      Resource  = "*"
+      Condition = { StringEquals = { "cloudwatch:namespace" = "Indus/Optimized" } }
+    }]
+  })
+}
+locals {
+  production_alarms = {
+    price-age = {
+      metric      = "PriceAge"
+      threshold   = 900
+      minutes     = 5
+      description = "No new price has been stored for 15 minutes, or the host stopped reporting."
+    }
+    price-feed = {
+      metric      = "PriceFeedsDisconnected"
+      threshold   = 1
+      minutes     = 15
+      description = "A price feed has been refused or disconnected for 15 minutes."
+    }
+    site = {
+      metric      = "SiteDown"
+      threshold   = 1
+      minutes     = 5
+      description = "The public site or its API has not answered for 5 minutes."
+    }
+  }
+}
+resource "aws_cloudwatch_metric_alarm" "production" {
+  for_each            = local.production_alarms
+  alarm_name          = "${local.name}-${each.key}"
+  alarm_description   = "${each.value.description} See docs/runbooks/market-data.md."
+  namespace           = "Indus/Optimized"
+  metric_name         = each.value.metric
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  threshold           = each.value.threshold
+  evaluation_periods  = each.value.minutes
+  period              = 60
+  statistic           = "Maximum"
+  treat_missing_data  = "breaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  ok_actions          = [aws_sns_topic.alerts.arn]
+  tags                = local.common_tags
 }
 resource "aws_cloudwatch_metric_alarm" "database_cpu" {
   count               = var.enable_supplementary_monitoring ? 1 : 0
@@ -493,7 +551,7 @@ resource "aws_cloudwatch_metric_alarm" "database_cpu" {
   period              = 300
   statistic           = "Average"
   treat_missing_data  = "notBreaching"
-  alarm_actions       = [aws_sns_topic.alerts[0].arn]
+  alarm_actions       = [aws_sns_topic.alerts.arn]
   dimensions          = { DBInstanceIdentifier = aws_db_instance.this.identifier }
   tags                = local.common_tags
 }
@@ -508,7 +566,7 @@ resource "aws_cloudwatch_metric_alarm" "host_status" {
   period              = 60
   statistic           = "Maximum"
   treat_missing_data  = "breaching"
-  alarm_actions       = [aws_sns_topic.alerts[0].arn]
+  alarm_actions       = [aws_sns_topic.alerts.arn]
   dimensions          = { InstanceId = aws_instance.host.id }
   tags                = local.common_tags
 }
@@ -523,7 +581,7 @@ resource "aws_cloudwatch_metric_alarm" "host_memory" {
   period              = 60
   statistic           = "Average"
   treat_missing_data  = "breaching"
-  alarm_actions       = [aws_sns_topic.alerts[0].arn]
+  alarm_actions       = [aws_sns_topic.alerts.arn]
   dimensions          = { InstanceId = aws_instance.host.id }
   tags                = local.common_tags
 }
@@ -538,7 +596,7 @@ resource "aws_cloudwatch_metric_alarm" "host_disk" {
   period              = 60
   statistic           = "Average"
   treat_missing_data  = "breaching"
-  alarm_actions       = [aws_sns_topic.alerts[0].arn]
+  alarm_actions       = [aws_sns_topic.alerts.arn]
   dimensions          = { InstanceId = aws_instance.host.id }
   tags                = local.common_tags
 }
@@ -553,7 +611,7 @@ resource "aws_cloudwatch_metric_alarm" "database_storage" {
   period              = 300
   statistic           = "Average"
   treat_missing_data  = "breaching"
-  alarm_actions       = [aws_sns_topic.alerts[0].arn]
+  alarm_actions       = [aws_sns_topic.alerts.arn]
   dimensions          = { DBInstanceIdentifier = aws_db_instance.this.identifier }
   tags                = local.common_tags
 }
@@ -568,14 +626,14 @@ resource "aws_cloudwatch_metric_alarm" "database_connections" {
   period              = 300
   statistic           = "Average"
   treat_missing_data  = "notBreaching"
-  alarm_actions       = [aws_sns_topic.alerts[0].arn]
+  alarm_actions       = [aws_sns_topic.alerts.arn]
   dimensions          = { DBInstanceIdentifier = aws_db_instance.this.identifier }
   tags                = local.common_tags
 }
 resource "aws_db_event_subscription" "database" {
   count            = var.enable_supplementary_monitoring ? 1 : 0
   name             = "${local.name}-database-events"
-  sns_topic        = aws_sns_topic.alerts[0].arn
+  sns_topic        = aws_sns_topic.alerts.arn
   source_type      = "db-instance"
   source_ids       = [aws_db_instance.this.identifier]
   event_categories = ["backup", "failure"]
@@ -603,7 +661,7 @@ resource "aws_cloudwatch_metric_alarm" "https_readiness" {
   period              = 60
   statistic           = "Minimum"
   treat_missing_data  = "breaching"
-  alarm_actions       = [aws_sns_topic.alerts[0].arn]
+  alarm_actions       = [aws_sns_topic.alerts.arn]
   dimensions          = { HealthCheckId = aws_route53_health_check.preview[0].id }
   tags                = local.common_tags
 }
@@ -619,7 +677,7 @@ resource "aws_budgets_budget" "monthly" {
     threshold                 = 80
     threshold_type            = "FORECASTED"
     notification_type         = "FORECASTED"
-    subscriber_sns_topic_arns = [aws_sns_topic.alerts[0].arn]
+    subscriber_sns_topic_arns = [aws_sns_topic.alerts.arn]
   }
   tags = local.common_tags
 }

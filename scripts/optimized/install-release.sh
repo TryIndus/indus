@@ -54,21 +54,22 @@ check_cognito_client() {
   market="$(sed -n 's/^MARKET_JWT_AUDIENCE=//p' "$directory/market-data.env" | tr -d "\"'\r")"
   [[ -n "$api" && "$api" == "$market" ]] || { echo "MARKET_JWT_AUDIENCE must equal COGNITO_CLIENT_ID in the runtime secrets" >&2; return 1; }
 }
-# Prints nothing unless every service is running, so a crash-looping worker cannot pass as released.
+# Prints nothing unless every service is running and passes its health check, so neither a
+# crash-looping worker nor a service that cannot do its work passes as released.
 running_services() {
   local service id state
   local states=""
   for service in valkey platform-api sidekiq platform-outbox market-data web-proxy; do
     id="$(docker compose --project-directory "$release_dir" --env-file "$release_dir/release.env" ps --all --quiet "$service")"
     [[ -n "$id" ]] || return 0
-    state="$(docker inspect --format '{{.State.Status}} {{.RestartCount}}' "$id")"
-    [[ "$state" == running\ * ]] || return 0
+    state="$(docker inspect --format '{{.State.Status}} {{.RestartCount}}{{if .State.Health}} {{.State.Health.Status}}{{end}}' "$id")"
+    [[ "$state" =~ ^running\ [0-9]+(\ healthy)?$ ]] || return 0
     states+="$service $state;"
   done
   echo "$states"
 }
-# An older market-data image refuses to start once a newer one has migrated the database, and the web
-# proxy waits for it. So the previous manifest is restored with the market-data image that works.
+# An older market-data image refuses to start once a newer one has migrated the database. So the
+# previous manifest is restored with the market-data image that works.
 restore_previous_release() {
   local directory="$1" id health image
   image="$(grep '^MARKET_DATA_IMAGE=' "$directory/release.env")"
@@ -83,6 +84,25 @@ restore_previous_release() {
     rm -f "$directory/release.env.bak"
     echo "kept the new market-data image, which is healthy" >&2
   fi
+}
+# Every release leaves about 0.8 GB of images, and releases stop when less than 5 GiB is free. The
+# current and previous releases stay, so going back does not depend on the registry.
+remove_old_images() {
+  local directory="$1" manifest image id keep=" "
+  for manifest in "$directory/release.env" "$directory/previous-release.env"; do
+    [[ -f "$manifest" ]] || continue
+    while IFS= read -r image; do
+      id="$(docker image inspect --format '{{.Id}}' "$image" 2>/dev/null)" || continue
+      keep+="$id "
+    done < <(sed -n 's/^[A-Z_]*_IMAGE=//p' "$manifest")
+  done
+  # Without a known release to keep, something is wrong and nothing is removed.
+  [[ "$keep" != " " ]] || return 0
+  docker image ls --no-trunc --format '{{.ID}} {{.Repository}}' | sort -u | while read -r id image; do
+    [[ "$image" == */indus-optimized/* && "$keep" != *" $id "* ]] || continue
+    # Docker refuses to remove an image that a container still uses.
+    docker image rm "$id" >/dev/null 2>&1 || true
+  done
 }
 refresh_secrets() {
   for secret in platform-api market-data research-worker; do
@@ -110,7 +130,9 @@ if [[ "$release_file" != "$release_dir/release.env" ]]; then
   install -m 0600 "$release_file" "$release_dir/release.env"
 fi
 install -m 0644 "$release_dir/indus-optimized.service" /etc/systemd/system/indus-optimized.service
+install -m 0644 "$release_dir/indus-health-report.service" "$release_dir/indus-health-report.timer" /etc/systemd/system/
 systemctl daemon-reload
+systemctl enable --now indus-health-report.timer
 docker compose --project-directory "$release_dir" --env-file "$release_dir/release.env" config >/dev/null
 docker compose --project-directory "$release_dir" --env-file "$release_dir/release.env" pull
 systemctl enable indus-optimized.service
@@ -132,3 +154,4 @@ if [[ "$ready" != true ]]; then
   fi
   exit 1
 fi
+remove_old_images "$release_dir" || echo "could not remove old images" >&2
