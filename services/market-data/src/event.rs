@@ -127,6 +127,8 @@ pub enum EventError {
     UnsupportedTopic(String),
     #[error("protobuf decode failed: {0}")]
     Decode(#[from] prost::DecodeError),
+    #[error("ask price is below the bid price")]
+    CrossedQuote,
 }
 
 impl NormalizedEvent {

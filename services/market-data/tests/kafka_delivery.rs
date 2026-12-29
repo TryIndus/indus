@@ -121,6 +121,9 @@ async fn transactional_publish_is_consumed_before_offsets_advance() {
     })
     .await
     .expect("duplicate outcomes were not counted");
+    // A batch in progress has a size but no duration yet, so the consumer must have stopped.
+    shutdown_tx.send(true).unwrap();
+    consumer.await.unwrap().unwrap();
     assert!(metrics.persisted.get() >= events.len() as u64);
     // Records are persisted together, so the duration counts batches and the batch sizes add up.
     assert!(metrics.consume_batch_size.get_sample_sum() >= 2. * events.len() as f64);
@@ -145,8 +148,6 @@ async fn transactional_publish_is_consumed_before_offsets_advance() {
     }
     assert_eq!(offsets.len(), 49);
     assert!(offsets.is_sorted_by(|first, second| first < second));
-    shutdown_tx.send(true).unwrap();
-    consumer.await.unwrap().unwrap();
 }
 
 /// Stops the consumer after its first new batch is durable but before the offsets are committed.

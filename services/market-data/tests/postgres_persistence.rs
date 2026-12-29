@@ -1,6 +1,6 @@
 use indus_market_data::{
     direct::{PostgresPublisher, run_journal_fanout},
-    event::NormalizedEvent,
+    event::{MarketQuoteEvent, NormalizedEvent},
     health::ServiceHealth,
     kafka::{EventPublisher, KafkaRecord},
     metrics::Metrics,
@@ -218,32 +218,82 @@ async fn direct_batches_store_every_field_once_and_keep_arrival_order() {
     assert_eq!(batched, row(&pool, "quotes", &single[1]).await);
 }
 
+/// A quote changed so that the database can never hold it.
+fn refused_quote(label: &str, change: fn(&mut MarketQuoteEvent)) -> NormalizedEvent {
+    let mut event = unique_events(label).remove(1);
+    if let NormalizedEvent::Quote(quote) = &mut event {
+        change(quote);
+    }
+    event
+}
+
 #[tokio::test]
-async fn an_invalid_event_does_not_block_valid_events_ahead_of_it() {
+async fn refused_events_are_set_aside_without_blocking_later_ones() {
     let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
         eprintln!("skipping PostgreSQL integration test: TEST_DATABASE_URL is unset");
         return;
     };
     let _journal = JOURNAL.lock().await;
     let store = Arc::new(PostgresStore::connect(&database_url).await.unwrap());
-    let mut events = unique_events("invalid");
-    if let NormalizedEvent::Quote(quote) = &mut events[1] {
-        quote.bid_price = "2".into();
-        quote.ask_price = "1".into();
-    }
-    events.push(unique_events("after-invalid").remove(0));
+    let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
+    let good = |label: &str| unique_events(label).remove(0);
+    // A bid without an ask arrives with an ask price of zero.
+    let one_sided = refused_quote("one-sided", |quote| quote.ask_price = "0".into());
+    let negative = refused_quote("negative", |quote| quote.bid_size = "-1".into());
+    let too_large = refused_quote("too-large", |quote| {
+        quote.ask_price = format!("1{}", "0".repeat(30))
+    });
 
-    // The batch itself is all or nothing.
-    assert!(store.persist_direct_batch(&events).await.is_err());
-    assert!(!store.has_consumed_event(id(&events[0])).await.unwrap());
+    // An invalid event found beforehand leaves the rest of its batch in one transaction.
+    use PersistOutcome::{Rejected, Stored};
+    let recognized = [good("before"), one_sided.clone(), good("after")];
+    assert_eq!(
+        store.persist_direct_batch(&recognized).await.unwrap(),
+        [Stored, Rejected, Stored]
+    );
 
+    // An event that only the database refuses fails the batch, which is then stored one by one.
+    let refused = [
+        good("before"),
+        negative.clone(),
+        too_large.clone(),
+        good("after"),
+    ];
+    assert!(store.persist_direct_batch(&refused).await.is_err());
+    assert!(!store.has_consumed_event(id(&refused[0])).await.unwrap());
     let metrics = Metrics::new().unwrap();
     let publisher = PostgresPublisher::new(store.clone(), metrics.clone());
-    assert!(publisher.publish(&events).await.is_err());
-    assert_eq!(metrics.persisted.get(), 1);
-    assert!(store.has_consumed_event(id(&events[0])).await.unwrap());
-    assert!(!store.has_consumed_event(id(&events[1])).await.unwrap());
-    assert!(!store.has_consumed_event(id(&events[2])).await.unwrap());
+    publisher.publish(&refused).await.unwrap();
+    assert_eq!(metrics.persisted.get(), 2);
+    assert_eq!(metrics.rejected.get(), 2);
+    for event in [&recognized[0], &recognized[2], &refused[0], &refused[3]] {
+        assert!(store.has_consumed_event(id(event)).await.unwrap());
+    }
+
+    // The provider repeats events after a reconnect. Each refusal is still recorded once.
+    publisher.publish(&refused).await.unwrap();
+    assert_eq!(metrics.persisted.get(), 2);
+    assert_eq!(metrics.duplicates.get(), 2);
+    for (event, reason) in [
+        (&one_sided, "ask price is below the bid price"),
+        (&negative, "violates check constraint"),
+        (&too_large, "numeric field overflow"),
+    ] {
+        assert!(!store.has_consumed_event(id(event)).await.unwrap());
+        let rows = sqlx::query_as::<_, (Option<i32>, Option<i64>, String, Vec<u8>)>(
+            "SELECT partition_id, offset_id, reason, payload \
+             FROM market_data.rejected_events WHERE event_id = $1",
+        )
+        .bind(id(event).to_string())
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        let (partition, offset, recorded, payload) = &rows[0];
+        assert_eq!((partition, offset), (&None, &None));
+        assert!(recorded.contains(reason), "{recorded}");
+        assert_eq!(payload, &event.encode());
+    }
 }
 
 #[tokio::test]
@@ -371,7 +421,7 @@ async fn a_refused_kafka_batch_stores_nothing_and_is_not_mistaken_for_an_outage(
     };
     let store = PostgresStore::connect(&database_url).await.unwrap();
     let base = unused_offsets();
-    let mut events = unique_events("kafka-refused");
+    let events = unique_events("kafka-refused");
     let used = unique_events("kafka-used-position").remove(0);
     store.persist(&record(&used, base)).await.unwrap();
 
@@ -383,16 +433,23 @@ async fn a_refused_kafka_batch_stores_nothing_and_is_not_mistaken_for_an_outage(
     assert!(!reused.is_unreachable());
     assert!(store.persist(&record(&events[0], base)).await.is_err());
 
-    if let NormalizedEvent::Quote(quote) = &mut events[1] {
-        quote.bid_price = "2".into();
-        quote.ask_price = "1".into();
-    }
-    let crossed = store
-        .persist_batch(&[record(&events[0], base + 1), record(&events[1], base + 2)])
-        .await
-        .unwrap_err();
-    assert!(!crossed.is_unreachable());
+    let negative = refused_quote("kafka-negative", |quote| quote.bid_size = "-1".into());
+    let records = [record(&events[0], base + 1), record(&negative, base + 2)];
+    let refused = store.persist_batch(&records).await.unwrap_err();
+    assert!(!refused.is_unreachable());
     assert!(!store.has_consumed_event(id(&events[0])).await.unwrap());
+
+    // The consumer then stores the records one at a time, which sets the invalid one aside.
+    use PersistOutcome::{Rejected, Stored};
+    assert_eq!(store.persist(&records[0]).await.unwrap(), Stored);
+    assert_eq!(store.persist(&records[1]).await.unwrap(), Rejected);
+
+    let one_sided = refused_quote("kafka-one-sided", |quote| quote.ask_price = "0".into());
+    let records = [record(&one_sided, base + 3), record(&events[1], base + 4)];
+    assert_eq!(
+        store.persist_batch(&records).await.unwrap(),
+        [Rejected, Stored]
+    );
 }
 
 #[tokio::test]

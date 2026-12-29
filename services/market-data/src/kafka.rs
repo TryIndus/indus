@@ -388,8 +388,8 @@ async fn store_and_commit<S: EventStore>(
                     return Ok(false);
                 }
             }
-            // One invalid event fails the whole batch. Persisting individually stores the valid
-            // events ahead of it and reports the event that is at fault.
+            // One event the database cannot hold fails the whole batch. Persisting individually
+            // stores the others and records that one as rejected.
             Err(error) => {
                 warn!(%error, count = records.len(), "batch was refused; persisting records individually");
                 break;

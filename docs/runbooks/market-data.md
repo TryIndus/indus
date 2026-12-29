@@ -51,7 +51,7 @@ Replay is deterministic. Repeating the command produces the same event IDs, and 
 - `health/ready` reports `kafka=unavailable`: inspect broker reachability, transaction permissions, consumer-group permissions, and OAuth refresh logs. The bounded provider pipeline applies backpressure while an uncommitted batch retries.
 - `stale` SSE events increase: confirm supported market hours, Alpaca subscription acknowledgements, upstream heartbeats, and reconnect logs before treating a quiet closed-market feed as an incident.
 - `market_stream_lagged_events_total` increases: a client is slower than the bounded stream buffer. The client receives an explicit gap and should reconnect with `Last-Event-ID` or fetch a bounded snapshot.
-- rejected events increase: inspect reasons and schema versions in `market_data.rejected_events`; do not delete or skip the record until contract compatibility is understood.
+- rejected events increase (`market_rejected_events_total`): group `market_data.rejected_events` by `reason`. An ask below the bid can be a genuine crossed or one-sided quote. Investigate any other reason, or a sudden rise, as a contract or schema mismatch; the raw event stays in the table until `MARKET_RETENTION_DAYS` passes.
 
 Never log or paste tokens, Alpaca credentials, raw provider payloads, or MSK OAuth values into an incident record.
 
