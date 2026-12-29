@@ -14,6 +14,7 @@ use crate::{
 };
 
 const JOURNAL_PAGE: usize = 1000;
+const JOURNAL_RETRY: Duration = Duration::from_secs(1);
 
 pub struct PostgresPublisher {
     store: Arc<PostgresStore>,
@@ -70,9 +71,13 @@ pub async fn run_journal_fanout(
             _ = polling.tick() => {
                 let rows = match store.journal_after(cursor, JOURNAL_PAGE as i64).await {
                     Ok(rows) => rows,
+                    // The cursor is kept. Starting over would send old prices again as if they were
+                    // new, and skip any that no longer fit in the replay buffer.
                     Err(error) => {
                         health.set_kafka_ready(false);
-                        return Err(error);
+                        warn!(%error, "journal could not be read; retrying from the same position");
+                        polling.reset_after(JOURNAL_RETRY);
+                        continue;
                     }
                 };
                 if rows.len() == JOURNAL_PAGE {

@@ -672,6 +672,73 @@ async fn journal_fanout_reads_a_backlog_without_waiting_between_pages() {
     fanout.await.unwrap().unwrap();
 }
 
+#[tokio::test]
+async fn a_journal_failure_does_not_repeat_or_skip_live_prices() {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("skipping PostgreSQL integration test: TEST_DATABASE_URL is unset");
+        return;
+    };
+    // The journal is made unavailable, so this runs on a database that no other test uses.
+    let admin = sqlx::PgPool::connect(&database_url).await.unwrap();
+    let name = format!("journal_failure_{}", std::process::id());
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let mut url = url::Url::parse(&database_url).unwrap();
+    url.set_path(&name);
+    let store = Arc::new(PostgresStore::connect(url.as_str()).await.unwrap());
+    let pool = sqlx::PgPool::connect(url.as_str()).await.unwrap();
+    let hub = Arc::new(StreamHub::new(64, 64, Duration::from_secs(30)));
+    let health = Arc::new(ServiceHealth::default());
+    let (shutdown, receiver) = tokio::sync::watch::channel(false);
+
+    let template = unique_events("failure").remove(1);
+    let event = |label: &str| with_id(&template, label);
+    let mut prices = hub.subscribe(template.symbol(), None).receiver;
+    let fanout = tokio::spawn(run_journal_fanout(
+        store.clone(),
+        hub.clone(),
+        health.clone(),
+        Metrics::new().unwrap(),
+        16,
+        receiver,
+    ));
+    let before = event("before");
+    store.persist_direct(&before).await.unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(5), prices.recv()).await;
+    assert_eq!(received.unwrap().unwrap().id, id(&before).to_string());
+
+    sqlx::query("ALTER TABLE market_data.direct_event_journal RENAME TO hidden")
+        .execute(&pool)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while health.readiness().transport == "ready" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    sqlx::query("ALTER TABLE market_data.hidden RENAME TO direct_event_journal")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let after = event("after");
+    store.persist_direct(&after).await.unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(5), prices.recv()).await;
+    assert_eq!(received.unwrap().unwrap().id, id(&after).to_string());
+
+    shutdown.send(true).unwrap();
+    fanout.await.unwrap().unwrap();
+    drop(store);
+    pool.close().await;
+    sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+}
+
 /// One bar and one quote with IDs that no other test run uses.
 fn unique_events(label: &str) -> Vec<NormalizedEvent> {
     parse_message(
