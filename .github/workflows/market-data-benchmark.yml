@@ -1,0 +1,77 @@
+name: Market-data benchmark
+
+# Never automatic. Start it from the Actions tab, or add the "benchmark" label to a pull request.
+on:
+  workflow_dispatch:
+    inputs:
+      transport:
+        description: Transport to measure
+        type: choice
+        options: [both, postgres, kafka]
+        default: both
+      runs:
+        description: Runs per transport (at least 3 for a citable result)
+        type: number
+        default: 3
+      prefill:
+        description: Events already stored when each run starts
+        type: number
+        default: 10000000
+  pull_request:
+    types: [labeled]
+
+concurrency:
+  group: market-data-benchmark-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: Capacity benchmark (${{ matrix.transport }})
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.label.name == 'benchmark' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        transport: ${{ fromJSON(inputs.transport && inputs.transport != 'both' && format('["{0}"]', inputs.transport) || '["postgres","kafka"]') }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Each pre-filled database needs about 10 GiB, and the hosted image leaves little room.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h /
+
+      - name: Build images
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: scripts/market-data-load/build.sh
+
+      - name: Run benchmark
+        env:
+          MDLOAD_HOST_LABEL: GitHub-hosted ubuntu-24.04 runner
+          MDLOAD_MIN_FREE_GB: "4"
+          TRANSPORT: ${{ matrix.transport }}
+          RUNS: ${{ inputs.runs || 3 }}
+          PREFILL: ${{ format('{0}', inputs.prefill) || 10000000 }}
+        run: >-
+          scripts/market-data-load/benchmark.sh --transport "$TRANSPORT" --runs "$RUNS"
+          -- --prefill "$PREFILL" --start-rate 1250
+
+      - name: Publish summary
+        if: ${{ always() }}
+        run: cat scripts/market-data-load/runs/benchmark-*/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: market-data-benchmark-${{ matrix.transport }}-${{ github.run_attempt }}
+          path: scripts/market-data-load/runs/
+          if-no-files-found: ignore
+          retention-days: 90

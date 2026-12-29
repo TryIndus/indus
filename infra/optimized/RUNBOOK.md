@@ -179,7 +179,7 @@ record provides no automatic Vercel failover.
 
 | Failure | Procedure |
 | --- | --- |
-| Bad release | Review `/opt/indus-optimized/previous-release.env`, restore the prior manifest through the release process, and dispatch `deploy`. Installer startup failure also attempts to restore the saved manifest. Verify health afterward. |
+| Bad release | Review `/opt/indus-optimized/previous-release.env`, restore the prior manifest through the release process, and dispatch `deploy`. Installer startup failure also attempts to restore the saved manifest, but keeps a healthy new market-data image, because the previous one refuses to start once a newer migration has run. Do the same when restoring by hand. Verify health afterward. |
 | Lost host | Replace it through a reviewed plan, restore configuration and secrets, and verify health before switching DNS. Recover Valkey from available backups; account for lost recent queue work. |
 | Database damage | Restore a tested RDS backup and reconcile writes after the recovery point. Image rollback does not undo migrations or data writes; schema corrections are forward-only. |
 | Identity migration | Map subjects through an audited process. Rails ownership uses `(issuer, external_subject)`; changing Cognito pools does not preserve ownership automatically. |

@@ -1,0 +1,17 @@
+**
+!services/
+!services/market-data/
+!services/market-data/Cargo.toml
+!services/market-data/Cargo.lock
+!services/market-data/rust-toolchain.toml
+!services/market-data/src/
+!services/market-data/src/**
+!services/market-data/migrations/
+!services/market-data/migrations/**
+!scripts/
+!scripts/market-data-load/
+!scripts/market-data-load/Cargo.toml
+!scripts/market-data-load/Cargo.lock
+!scripts/market-data-load/rust-toolchain.toml
+!scripts/market-data-load/src/
+!scripts/market-data-load/src/**

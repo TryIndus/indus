@@ -1,10 +1,13 @@
+use std::collections::HashSet;
+
 use async_trait::async_trait;
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use chrono::{DateTime, Utc};
+use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
-    event::{AssetClass, EventError, NormalizedEvent, timestamp},
+    event::{AssetClass, EventError, MarketBarEvent, MarketQuoteEvent, NormalizedEvent, timestamp},
     kafka::KafkaRecord,
 };
 
@@ -32,9 +35,61 @@ pub enum StoreError {
     EventId,
 }
 
+impl StoreError {
+    /// True when the database did not answer, so the same work can succeed later unchanged.
+    pub fn is_unreachable(&self) -> bool {
+        matches!(self, Self::Database(error) if error.as_database_error().is_none())
+    }
+}
+
+const JOURNAL_LOCK: &str =
+    "SELECT pg_advisory_xact_lock(hashtext('market_data.direct_event_journal'))";
+
 #[async_trait]
 pub trait EventStore: Send + Sync {
     async fn persist(&self, record: &KafkaRecord) -> Result<PersistOutcome, StoreError>;
+
+    /// Persists records together, returning one outcome per record in input order. After an error
+    /// some records may be stored; persisting them again is safe.
+    async fn persist_batch(
+        &self,
+        records: &[KafkaRecord],
+    ) -> Result<Vec<PersistOutcome>, StoreError>;
+}
+
+/// A decoded event whose identity and timestamps were checked before a transaction is opened.
+struct Prepared {
+    event: NormalizedEvent,
+    event_id: Uuid,
+    occurred_at: DateTime<Utc>,
+    position: Option<(i32, i64)>,
+}
+
+impl Prepared {
+    fn new(event: NormalizedEvent, position: Option<(i32, i64)>) -> Result<Self, StoreError> {
+        let envelope = event.envelope()?;
+        let event_id = Uuid::parse_str(&envelope.event_id).map_err(|_| StoreError::EventId)?;
+        let occurred_at = timestamp(envelope.occurred_at.as_ref(), "occurred_at")?;
+        // The value PostgreSQL returns, in whole microseconds and without leap seconds, because the
+        // two are compared to tell new events from duplicates.
+        let occurred_at = DateTime::from_timestamp_micros(occurred_at.timestamp_micros())
+            .ok_or(EventError::InvalidTimestamp("occurred_at"))?;
+        match &event {
+            NormalizedEvent::Bar(event) => {
+                timestamp(event.window_start.as_ref(), "window_start")?;
+                timestamp(event.window_end.as_ref(), "window_end")?;
+            }
+            NormalizedEvent::Quote(event) => {
+                timestamp(event.observed_at.as_ref(), "observed_at")?;
+            }
+        }
+        Ok(Self {
+            event,
+            event_id,
+            occurred_at,
+            position,
+        })
+    }
 }
 
 impl PostgresStore {
@@ -54,6 +109,7 @@ impl PostgresStore {
         Ok(())
     }
 
+    /// Reads the whole table, because no index starts with the event ID. For tests and diagnosis.
     pub async fn has_consumed_event(&self, event_id: Uuid) -> Result<bool, StoreError> {
         let exists = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT 1 FROM market_data.consumed_events WHERE event_id = $1)",
@@ -83,8 +139,71 @@ impl PostgresStore {
         event: &NormalizedEvent,
     ) -> Result<PersistOutcome, StoreError> {
         let validated = NormalizedEvent::decode(event.topic(), &event.encode())?;
-        self.persist_validated(validated, event.topic(), None, true)
+        self.persist_prepared(Prepared::new(validated, None)?, true)
             .await
+    }
+
+    /// Persists a batch in one transaction, returning one outcome per event in input order.
+    /// Either every new event in the batch is stored or none is.
+    pub async fn persist_direct_batch(
+        &self,
+        events: &[NormalizedEvent],
+    ) -> Result<Vec<PersistOutcome>, StoreError> {
+        let prepared = events
+            .iter()
+            .map(|event| {
+                let event = NormalizedEvent::decode(event.topic(), &event.encode())?;
+                Prepared::new(event, None)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.persist_prepared_batch(prepared, true).await
+    }
+
+    async fn persist_prepared_batch(
+        &self,
+        batch: Vec<Prepared>,
+        journal: bool,
+    ) -> Result<Vec<PersistOutcome>, StoreError> {
+        if batch.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut identities = IdentityRows::default();
+        for item in &batch {
+            identities.push(item);
+        }
+        let mut transaction = self.pool.begin().await?;
+        if journal {
+            sqlx::query(JOURNAL_LOCK).execute(&mut *transaction).await?;
+        }
+        let mut inserted = identities.insert(&mut transaction).await?;
+
+        let mut outcomes = Vec::with_capacity(batch.len());
+        let mut bars = BarRows::default();
+        let mut quotes = QuoteRows::default();
+        let mut entries = JournalRows::default();
+        for item in batch {
+            // Removing the identity makes a repeat within the batch a duplicate of its first
+            // occurrence.
+            if !inserted.remove(&(item.event_id, item.occurred_at)) {
+                outcomes.push(PersistOutcome::Duplicate);
+                continue;
+            }
+            if journal {
+                entries.push(&item);
+            }
+            match item.event {
+                NormalizedEvent::Bar(event) => bars.push(item.event_id, item.occurred_at, event)?,
+                NormalizedEvent::Quote(event) => {
+                    quotes.push(item.event_id, item.occurred_at, event)?
+                }
+            }
+            outcomes.push(PersistOutcome::Stored);
+        }
+        bars.insert(&mut transaction).await?;
+        quotes.insert(&mut transaction).await?;
+        entries.insert(&mut transaction).await?;
+        transaction.commit().await?;
+        Ok(outcomes)
     }
 
     pub async fn journal_start(&self, replay_capacity: usize) -> Result<i64, StoreError> {
@@ -122,43 +241,27 @@ impl PostgresStore {
         Ok(())
     }
 
-    async fn persist_validated(
+    async fn persist_prepared(
         &self,
-        event: NormalizedEvent,
-        topic: &str,
-        position: Option<(i32, i64)>,
+        prepared: Prepared,
         journal: bool,
     ) -> Result<PersistOutcome, StoreError> {
-        let envelope = event.envelope()?;
-        let event_id = match Uuid::parse_str(&envelope.event_id) {
-            Ok(event_id) => event_id,
-            Err(_) => return Err(StoreError::EventId),
-        };
-        let occurred_at = match timestamp(envelope.occurred_at.as_ref(), "occurred_at") {
-            Ok(occurred_at) => occurred_at,
-            Err(error) => return Err(StoreError::Event(error)),
-        };
-        let market_timestamp = match &event {
-            NormalizedEvent::Bar(event) => timestamp(event.window_start.as_ref(), "window_start")
-                .and_then(|_| timestamp(event.window_end.as_ref(), "window_end")),
-            NormalizedEvent::Quote(event) => timestamp(event.observed_at.as_ref(), "observed_at"),
-        };
-        if let Err(error) = market_timestamp {
-            return Err(StoreError::Event(error));
-        }
+        let Prepared {
+            event,
+            event_id,
+            occurred_at,
+            position,
+        } = prepared;
+        let topic = event.topic();
         let encoded = journal.then(|| event.encode());
         let mut transaction = self.pool.begin().await?;
         if journal {
-            sqlx::query(
-                "SELECT pg_advisory_xact_lock(hashtext('market_data.direct_event_journal'))",
-            )
-            .execute(&mut *transaction)
-            .await?;
+            sqlx::query(JOURNAL_LOCK).execute(&mut *transaction).await?;
         }
         let inserted = sqlx::query(
             "INSERT INTO market_data.consumed_events \
              (event_id, topic, partition_id, offset_id, occurred_at) \
-             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (event_id) DO NOTHING",
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (occurred_at, event_id) DO NOTHING",
         )
         .bind(event_id)
         .bind(topic)
@@ -224,8 +327,8 @@ impl PostgresStore {
             }
         }
         if let Some(payload) = encoded {
-            sqlx::query("INSERT INTO market_data.direct_event_journal (event_id, topic, payload) VALUES ($1, $2, $3)")
-                .bind(event_id).bind(topic).bind(payload).execute(&mut *transaction).await?;
+            sqlx::query("INSERT INTO market_data.direct_event_journal (event_id, occurred_at, topic, payload) VALUES ($1, $2, $3, $4)")
+                .bind(event_id).bind(occurred_at).bind(topic).bind(payload).execute(&mut *transaction).await?;
         }
         transaction.commit().await?;
         Ok(PersistOutcome::Stored)
@@ -254,26 +357,61 @@ impl PostgresStore {
     }
 }
 
+fn prepare(record: &KafkaRecord) -> Result<Prepared, StoreError> {
+    let event = NormalizedEvent::decode(&record.topic, &record.payload)?;
+    Prepared::new(event, Some((record.partition, record.offset)))
+}
+
+/// Why a record can never be stored, or `None` when the failure is worth retrying.
+fn rejection(error: &StoreError) -> Option<String> {
+    match error {
+        StoreError::Event(error) => Some(error.to_string()),
+        StoreError::EventId => Some(error.to_string()),
+        StoreError::Database(_) | StoreError::Migration(_) => None,
+    }
+}
+
 #[async_trait]
 impl EventStore for PostgresStore {
     async fn persist(&self, record: &KafkaRecord) -> Result<PersistOutcome, StoreError> {
-        let event = match NormalizedEvent::decode(&record.topic, &record.payload) {
-            Ok(event) => event,
-            Err(error) => return self.reject(record, &error.to_string()).await,
+        let result = match prepare(record) {
+            Ok(prepared) => self.persist_prepared(prepared, false).await,
+            Err(error) => Err(error),
         };
-        match self
-            .persist_validated(
-                event,
-                &record.topic,
-                Some((record.partition, record.offset)),
-                false,
-            )
-            .await
-        {
-            Err(StoreError::Event(error)) => self.reject(record, &error.to_string()).await,
-            Err(StoreError::EventId) => self.reject(record, &StoreError::EventId.to_string()).await,
+        match result {
+            Err(error) => match rejection(&error) {
+                Some(reason) => self.reject(record, &reason).await,
+                None => Err(error),
+            },
             result => result,
         }
+    }
+
+    async fn persist_batch(
+        &self,
+        records: &[KafkaRecord],
+    ) -> Result<Vec<PersistOutcome>, StoreError> {
+        let mut outcomes = vec![PersistOutcome::Rejected; records.len()];
+        let mut indexes = Vec::with_capacity(records.len());
+        let mut batch = Vec::with_capacity(records.len());
+        for (index, record) in records.iter().enumerate() {
+            match prepare(record) {
+                Ok(prepared) => {
+                    indexes.push(index);
+                    batch.push(prepared);
+                }
+                Err(error) => match rejection(&error) {
+                    // Recorded durably before the caller can commit an offset past it.
+                    Some(reason) => outcomes[index] = self.reject(record, &reason).await?,
+                    None => return Err(error),
+                },
+            }
+        }
+        let stored = self.persist_prepared_batch(batch, false).await?;
+        for (index, outcome) in indexes.into_iter().zip(stored) {
+            outcomes[index] = outcome;
+        }
+        Ok(outcomes)
     }
 }
 
@@ -282,5 +420,275 @@ fn asset_name(value: i32) -> &'static str {
         AssetClass::Equity => "equity",
         AssetClass::Crypto => "crypto",
         AssetClass::Unspecified => "unspecified",
+    }
+}
+
+fn bigint(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+/// One PostgreSQL array literal. UNNEST flattens nested arrays, so each row carries its own as text.
+fn array_literal(items: &[String]) -> String {
+    let mut literal = String::from("{");
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            literal.push(',');
+        }
+        literal.push('"');
+        for character in item.chars() {
+            if matches!(character, '"' | '\\') {
+                literal.push('\\');
+            }
+            literal.push(character);
+        }
+        literal.push('"');
+    }
+    literal.push('}');
+    literal
+}
+
+#[derive(Default)]
+struct IdentityRows {
+    event_id: Vec<Uuid>,
+    topic: Vec<&'static str>,
+    partition_id: Vec<Option<i32>>,
+    offset_id: Vec<Option<i64>>,
+    occurred_at: Vec<DateTime<Utc>>,
+}
+
+impl IdentityRows {
+    fn push(&mut self, item: &Prepared) {
+        self.event_id.push(item.event_id);
+        self.topic.push(item.event.topic());
+        self.partition_id.push(item.position.map(|value| value.0));
+        self.offset_id.push(item.position.map(|value| value.1));
+        self.occurred_at.push(item.occurred_at);
+    }
+
+    /// Returns the identities that were new.
+    async fn insert(
+        self,
+        transaction: &mut Transaction<'_, Postgres>,
+    ) -> Result<HashSet<(Uuid, DateTime<Utc>)>, StoreError> {
+        // Naming the conflict target keeps a reused Kafka offset an error instead of a silent skip.
+        // A fixed insert order keeps two consumers replaying the same records from deadlocking.
+        // Arrival order breaks ties, so a repeated event keeps the offset of its first copy.
+        let rows = sqlx::query_as::<_, (Uuid, DateTime<Utc>)>(
+            "INSERT INTO market_data.consumed_events \
+             (event_id, topic, partition_id, offset_id, occurred_at) \
+             SELECT event_id, topic, partition_id, offset_id, occurred_at \
+             FROM UNNEST($1::uuid[], $2::text[], $3::integer[], $4::bigint[], $5::timestamptz[]) \
+               WITH ORDINALITY \
+               AS batch(event_id, topic, partition_id, offset_id, occurred_at, ord) \
+             ORDER BY occurred_at, event_id, ord \
+             ON CONFLICT (occurred_at, event_id) DO NOTHING \
+             RETURNING event_id, occurred_at",
+        )
+        .bind(self.event_id)
+        .bind(self.topic)
+        .bind(self.partition_id)
+        .bind(self.offset_id)
+        .bind(self.occurred_at)
+        .fetch_all(&mut **transaction)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+}
+
+#[derive(Default)]
+struct BarRows {
+    event_id: Vec<Uuid>,
+    symbol: Vec<String>,
+    asset_class: Vec<&'static str>,
+    interval: Vec<String>,
+    window_start: Vec<DateTime<Utc>>,
+    window_end: Vec<DateTime<Utc>>,
+    open: Vec<String>,
+    high: Vec<String>,
+    low: Vec<String>,
+    close: Vec<String>,
+    volume: Vec<String>,
+    trade_count: Vec<i64>,
+    volume_weighted_price: Vec<String>,
+    provider_sequence: Vec<i64>,
+    occurred_at: Vec<DateTime<Utc>>,
+}
+
+impl BarRows {
+    fn push(
+        &mut self,
+        event_id: Uuid,
+        occurred_at: DateTime<Utc>,
+        event: MarketBarEvent,
+    ) -> Result<(), StoreError> {
+        self.window_start
+            .push(timestamp(event.window_start.as_ref(), "window_start")?);
+        self.window_end
+            .push(timestamp(event.window_end.as_ref(), "window_end")?);
+        self.event_id.push(event_id);
+        self.symbol.push(event.symbol);
+        self.asset_class.push(asset_name(event.asset_class));
+        self.interval.push(event.interval);
+        self.open.push(event.open);
+        self.high.push(event.high);
+        self.low.push(event.low);
+        self.close.push(event.close);
+        self.volume.push(event.volume);
+        self.trade_count.push(bigint(event.trade_count));
+        self.volume_weighted_price.push(event.volume_weighted_price);
+        self.provider_sequence.push(bigint(event.provider_sequence));
+        self.occurred_at.push(occurred_at);
+        Ok(())
+    }
+
+    async fn insert(self, transaction: &mut Transaction<'_, Postgres>) -> Result<(), StoreError> {
+        if self.event_id.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "INSERT INTO market_data.bars \
+             (event_id, symbol, asset_class, interval_name, window_start, window_end, \
+              open_price, high_price, low_price, close_price, volume, trade_count, \
+              volume_weighted_price, provider_sequence, occurred_at) \
+             SELECT event_id, symbol, asset_class, interval_name, window_start, window_end, \
+                    open::numeric, high::numeric, low::numeric, close::numeric, volume::numeric, \
+                    trade_count, NULLIF(vwap, '')::numeric, provider_sequence, occurred_at \
+             FROM UNNEST($1::uuid[], $2::text[], $3::text[], $4::text[], $5::timestamptz[], \
+                         $6::timestamptz[], $7::text[], $8::text[], $9::text[], $10::text[], \
+                         $11::text[], $12::bigint[], $13::text[], $14::bigint[], $15::timestamptz[]) \
+               AS batch(event_id, symbol, asset_class, interval_name, window_start, window_end, \
+                        open, high, low, close, volume, trade_count, vwap, provider_sequence, \
+                        occurred_at)",
+        )
+        .bind(self.event_id)
+        .bind(self.symbol)
+        .bind(self.asset_class)
+        .bind(self.interval)
+        .bind(self.window_start)
+        .bind(self.window_end)
+        .bind(self.open)
+        .bind(self.high)
+        .bind(self.low)
+        .bind(self.close)
+        .bind(self.volume)
+        .bind(self.trade_count)
+        .bind(self.volume_weighted_price)
+        .bind(self.provider_sequence)
+        .bind(self.occurred_at)
+        .execute(&mut **transaction)
+        .await?;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct QuoteRows {
+    event_id: Vec<Uuid>,
+    symbol: Vec<String>,
+    asset_class: Vec<&'static str>,
+    observed_at: Vec<DateTime<Utc>>,
+    bid_price: Vec<String>,
+    ask_price: Vec<String>,
+    bid_size: Vec<String>,
+    ask_size: Vec<String>,
+    conditions: Vec<String>,
+    tape: Vec<String>,
+    provider_sequence: Vec<i64>,
+    occurred_at: Vec<DateTime<Utc>>,
+}
+
+impl QuoteRows {
+    fn push(
+        &mut self,
+        event_id: Uuid,
+        occurred_at: DateTime<Utc>,
+        event: MarketQuoteEvent,
+    ) -> Result<(), StoreError> {
+        self.observed_at
+            .push(timestamp(event.observed_at.as_ref(), "observed_at")?);
+        self.event_id.push(event_id);
+        self.symbol.push(event.symbol);
+        self.asset_class.push(asset_name(event.asset_class));
+        self.bid_price.push(event.bid_price);
+        self.ask_price.push(event.ask_price);
+        self.bid_size.push(event.bid_size);
+        self.ask_size.push(event.ask_size);
+        self.conditions.push(array_literal(&event.conditions));
+        self.tape.push(event.tape);
+        self.provider_sequence.push(bigint(event.provider_sequence));
+        self.occurred_at.push(occurred_at);
+        Ok(())
+    }
+
+    async fn insert(self, transaction: &mut Transaction<'_, Postgres>) -> Result<(), StoreError> {
+        if self.event_id.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "INSERT INTO market_data.quotes \
+             (event_id, symbol, asset_class, observed_at, bid_price, ask_price, bid_size, \
+              ask_size, conditions, tape, provider_sequence, occurred_at) \
+             SELECT event_id, symbol, asset_class, observed_at, bid_price::numeric, \
+                    ask_price::numeric, bid_size::numeric, ask_size::numeric, \
+                    conditions::text[], tape, provider_sequence, occurred_at \
+             FROM UNNEST($1::uuid[], $2::text[], $3::text[], $4::timestamptz[], $5::text[], \
+                         $6::text[], $7::text[], $8::text[], $9::text[], $10::text[], \
+                         $11::bigint[], $12::timestamptz[]) \
+               AS batch(event_id, symbol, asset_class, observed_at, bid_price, ask_price, \
+                        bid_size, ask_size, conditions, tape, provider_sequence, occurred_at)",
+        )
+        .bind(self.event_id)
+        .bind(self.symbol)
+        .bind(self.asset_class)
+        .bind(self.observed_at)
+        .bind(self.bid_price)
+        .bind(self.ask_price)
+        .bind(self.bid_size)
+        .bind(self.ask_size)
+        .bind(self.conditions)
+        .bind(self.tape)
+        .bind(self.provider_sequence)
+        .bind(self.occurred_at)
+        .execute(&mut **transaction)
+        .await?;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct JournalRows {
+    event_id: Vec<Uuid>,
+    occurred_at: Vec<DateTime<Utc>>,
+    topic: Vec<&'static str>,
+    payload: Vec<Vec<u8>>,
+}
+
+impl JournalRows {
+    fn push(&mut self, item: &Prepared) {
+        self.event_id.push(item.event_id);
+        self.occurred_at.push(item.occurred_at);
+        self.topic.push(item.event.topic());
+        self.payload.push(item.event.encode());
+    }
+
+    async fn insert(self, transaction: &mut Transaction<'_, Postgres>) -> Result<(), StoreError> {
+        if self.event_id.is_empty() {
+            return Ok(());
+        }
+        // Ordered, so journal sequences follow the order in which events arrived.
+        sqlx::query(
+            "INSERT INTO market_data.direct_event_journal (event_id, occurred_at, topic, payload) \
+             SELECT event_id, occurred_at, topic, payload \
+             FROM UNNEST($1::uuid[], $2::timestamptz[], $3::text[], $4::bytea[]) \
+               WITH ORDINALITY AS batch(event_id, occurred_at, topic, payload, ord) \
+             ORDER BY ord",
+        )
+        .bind(self.event_id)
+        .bind(self.occurred_at)
+        .bind(self.topic)
+        .bind(self.payload)
+        .execute(&mut **transaction)
+        .await?;
+        Ok(())
     }
 }

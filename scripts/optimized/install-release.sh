@@ -67,6 +67,23 @@ running_services() {
   done
   echo "$states"
 }
+# An older market-data image refuses to start once a newer one has migrated the database, and the web
+# proxy waits for it. So the previous manifest is restored with the market-data image that works.
+restore_previous_release() {
+  local directory="$1" id health image
+  image="$(grep '^MARKET_DATA_IMAGE=' "$directory/release.env")"
+  id="$(docker compose --project-directory "$directory" --env-file "$directory/release.env" ps --all --quiet market-data)"
+  health=""
+  if [[ -n "$id" ]]; then
+    health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$id")"
+  fi
+  install -m 0600 "$directory/previous-release.env" "$directory/release.env"
+  if [[ "$health" == healthy ]]; then
+    sed -i.bak "s|^MARKET_DATA_IMAGE=.*|$image|" "$directory/release.env"
+    rm -f "$directory/release.env.bak"
+    echo "kept the new market-data image, which is healthy" >&2
+  fi
+}
 refresh_secrets() {
   for secret in platform-api market-data research-worker; do
     arn_file="$release_dir/${secret}.secret-arn"
@@ -110,7 +127,7 @@ done
 if [[ "$ready" != true ]]; then
   echo "optimized release did not keep every service running" >&2
   if [[ -f "$release_dir/previous-release.env" ]]; then
-    install -m 0600 "$release_dir/previous-release.env" "$release_dir/release.env"
+    restore_previous_release "$release_dir"
     systemctl restart indus-optimized.service
   fi
   exit 1

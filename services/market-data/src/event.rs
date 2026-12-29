@@ -260,6 +260,23 @@ mod tests {
     }
 
     #[test]
+    fn events_at_different_times_never_share_an_id() {
+        // The database detects duplicates by occurrence time and ID together.
+        let quote = |time: &str| {
+            let message = format!(
+                r#"[{{"T":"q","S":"AAPL","bp":1,"ap":2,"bs":1,"as":1,"t":"{time}","c":["R"],"z":"C"}}]"#
+            );
+            let events =
+                crate::provider::parse_message(&message, crate::provider::FeedKind::Equity)
+                    .unwrap();
+            events[0].envelope().unwrap().event_id.clone()
+        };
+        let first = quote("2026-01-01T12:00:00.000000001Z");
+        assert_eq!(first, quote("2026-01-01T12:00:00.000000001Z"));
+        assert_ne!(first, quote("2026-01-01T12:00:00.000000002Z"));
+    }
+
+    #[test]
     fn decoding_rejects_unknown_topics_missing_envelopes_and_future_versions() {
         assert!(matches!(
             NormalizedEvent::decode("market.unknown.v1", &[]),
