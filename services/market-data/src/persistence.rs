@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{borrow::Cow, collections::HashSet};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -45,6 +45,9 @@ impl StoreError {
 const JOURNAL_LOCK: &str =
     "SELECT pg_advisory_xact_lock(hashtext('market_data.direct_event_journal'))";
 
+/// The longest reason `market_data.rejected_events` accepts.
+const MAX_REASON: usize = 500;
+
 #[async_trait]
 pub trait EventStore: Send + Sync {
     async fn persist(&self, record: &KafkaRecord) -> Result<PersistOutcome, StoreError>;
@@ -81,6 +84,9 @@ impl Prepared {
             }
             NormalizedEvent::Quote(event) => {
                 timestamp(event.observed_at.as_ref(), "observed_at")?;
+                if is_below(&event.ask_price, &event.bid_price) {
+                    return Err(EventError::CrossedQuote.into());
+                }
             }
         }
         Ok(Self {
@@ -89,6 +95,42 @@ impl Prepared {
             occurred_at,
             position,
         })
+    }
+}
+
+/// An encoded event and its Kafka position, which events written directly do not have.
+struct Source<'a> {
+    event_id: Option<&'a str>,
+    topic: &'a str,
+    position: Option<(i32, i64)>,
+    payload: Cow<'a, [u8]>,
+}
+
+impl<'a> Source<'a> {
+    fn direct(event: &'a NormalizedEvent) -> Self {
+        Self {
+            event_id: event
+                .envelope()
+                .ok()
+                .map(|envelope| envelope.event_id.as_str()),
+            topic: event.topic(),
+            position: None,
+            payload: Cow::Owned(event.encode()),
+        }
+    }
+
+    fn kafka(record: &'a KafkaRecord) -> Self {
+        Self {
+            event_id: record.event_id.as_deref(),
+            topic: &record.topic,
+            position: Some((record.partition, record.offset)),
+            payload: Cow::Borrowed(&record.payload),
+        }
+    }
+
+    fn prepare(&self) -> Result<Prepared, StoreError> {
+        let event = NormalizedEvent::decode(self.topic, &self.payload)?;
+        Prepared::new(event, self.position)
     }
 }
 
@@ -131,32 +173,75 @@ impl PostgresStore {
         sqlx::query("DELETE FROM market_data.direct_event_journal WHERE recorded_at < clock_timestamp() - make_interval(days => $1)")
             .bind(i32::try_from(retention_days).unwrap_or(i32::MAX))
             .execute(&self.pool).await?;
+        sqlx::query("DELETE FROM market_data.rejected_events WHERE rejected_at < clock_timestamp() - make_interval(days => $1)")
+            .bind(i32::try_from(retention_days).unwrap_or(i32::MAX))
+            .execute(&self.pool).await?;
         Ok(())
     }
 
+    /// Persists one event, or records it as rejected when it can never be stored.
     pub async fn persist_direct(
         &self,
         event: &NormalizedEvent,
     ) -> Result<PersistOutcome, StoreError> {
-        let validated = NormalizedEvent::decode(event.topic(), &event.encode())?;
-        self.persist_prepared(Prepared::new(validated, None)?, true)
-            .await
+        self.persist_source(&Source::direct(event), true).await
     }
 
     /// Persists a batch in one transaction, returning one outcome per event in input order.
-    /// Either every new event in the batch is stored or none is.
+    /// Events found invalid beforehand are recorded as rejected. Either every other new event in
+    /// the batch is stored or none is.
     pub async fn persist_direct_batch(
         &self,
         events: &[NormalizedEvent],
     ) -> Result<Vec<PersistOutcome>, StoreError> {
-        let prepared = events
-            .iter()
-            .map(|event| {
-                let event = NormalizedEvent::decode(event.topic(), &event.encode())?;
-                Prepared::new(event, None)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        self.persist_prepared_batch(prepared, true).await
+        let sources = events.iter().map(Source::direct).collect::<Vec<_>>();
+        self.persist_sources(&sources, true).await
+    }
+
+    async fn persist_source(
+        &self,
+        source: &Source<'_>,
+        journal: bool,
+    ) -> Result<PersistOutcome, StoreError> {
+        let result = match source.prepare() {
+            Ok(prepared) => self.persist_prepared(prepared, journal).await,
+            Err(error) => Err(error),
+        };
+        match result {
+            Err(error) => match rejection(&error) {
+                Some(reason) => self.reject(source, &reason).await,
+                None => Err(error),
+            },
+            result => result,
+        }
+    }
+
+    async fn persist_sources(
+        &self,
+        sources: &[Source<'_>],
+        journal: bool,
+    ) -> Result<Vec<PersistOutcome>, StoreError> {
+        let mut outcomes = vec![PersistOutcome::Rejected; sources.len()];
+        let mut indexes = Vec::with_capacity(sources.len());
+        let mut batch = Vec::with_capacity(sources.len());
+        for (index, source) in sources.iter().enumerate() {
+            match source.prepare() {
+                Ok(prepared) => {
+                    indexes.push(index);
+                    batch.push(prepared);
+                }
+                Err(error) => match rejection(&error) {
+                    // Recorded durably before the caller can move past it.
+                    Some(reason) => outcomes[index] = self.reject(source, &reason).await?,
+                    None => return Err(error),
+                },
+            }
+        }
+        let stored = self.persist_prepared_batch(batch, journal).await?;
+        for (index, outcome) in indexes.into_iter().zip(stored) {
+            outcomes[index] = outcome;
+        }
+        Ok(outcomes)
     }
 
     async fn persist_prepared_batch(
@@ -336,82 +421,66 @@ impl PostgresStore {
 
     async fn reject(
         &self,
-        record: &KafkaRecord,
+        source: &Source<'_>,
         reason: &str,
     ) -> Result<PersistOutcome, StoreError> {
+        // A retry can reject the same event again, which the position or the event ID detects.
         sqlx::query(
             "INSERT INTO market_data.rejected_events \
              (event_id, topic, partition_id, offset_id, reason, payload) \
              VALUES ($1, $2, $3, $4, $5, $6) \
-             ON CONFLICT (topic, partition_id, offset_id) DO NOTHING",
+             ON CONFLICT DO NOTHING",
         )
-        .bind(record.event_id.as_deref())
-        .bind(&record.topic)
-        .bind(record.partition)
-        .bind(record.offset)
+        .bind(source.event_id)
+        .bind(source.topic)
+        .bind(source.position.map(|value| value.0))
+        .bind(source.position.map(|value| value.1))
         .bind(reason)
-        .bind(&record.payload)
+        .bind(&*source.payload)
         .execute(&self.pool)
         .await?;
         Ok(PersistOutcome::Rejected)
     }
 }
 
-fn prepare(record: &KafkaRecord) -> Result<Prepared, StoreError> {
-    let event = NormalizedEvent::decode(&record.topic, &record.payload)?;
-    Prepared::new(event, Some((record.partition, record.offset)))
-}
-
-/// Why a record can never be stored, or `None` when the failure is worth retrying.
+/// Why an event can never be stored, or `None` when the failure is worth retrying.
 fn rejection(error: &StoreError) -> Option<String> {
     match error {
         StoreError::Event(error) => Some(error.to_string()),
         StoreError::EventId => Some(error.to_string()),
-        StoreError::Database(_) | StoreError::Migration(_) => None,
+        StoreError::Database(error) => {
+            let error = error.as_database_error()?;
+            let code = error.code()?;
+            // Class 22 is a value the column cannot hold and 23514 a failed check constraint. Both
+            // depend only on the event, unlike a reused Kafka offset or a lost connection.
+            (code.starts_with("22") || code == "23514")
+                .then(|| error.message().chars().take(MAX_REASON).collect())
+        }
+        StoreError::Migration(_) => None,
     }
+}
+
+/// Compares decimal text. Rounding never reverses an order, so true is always right; a difference
+/// too small to see is left for the database to refuse.
+fn is_below(first: &str, second: &str) -> bool {
+    matches!(
+        (first.parse::<f64>(), second.parse::<f64>()),
+        (Ok(first), Ok(second)) if first < second
+    )
 }
 
 #[async_trait]
 impl EventStore for PostgresStore {
     async fn persist(&self, record: &KafkaRecord) -> Result<PersistOutcome, StoreError> {
-        let result = match prepare(record) {
-            Ok(prepared) => self.persist_prepared(prepared, false).await,
-            Err(error) => Err(error),
-        };
-        match result {
-            Err(error) => match rejection(&error) {
-                Some(reason) => self.reject(record, &reason).await,
-                None => Err(error),
-            },
-            result => result,
-        }
+        self.persist_source(&Source::kafka(record), false).await
     }
 
     async fn persist_batch(
         &self,
         records: &[KafkaRecord],
     ) -> Result<Vec<PersistOutcome>, StoreError> {
-        let mut outcomes = vec![PersistOutcome::Rejected; records.len()];
-        let mut indexes = Vec::with_capacity(records.len());
-        let mut batch = Vec::with_capacity(records.len());
-        for (index, record) in records.iter().enumerate() {
-            match prepare(record) {
-                Ok(prepared) => {
-                    indexes.push(index);
-                    batch.push(prepared);
-                }
-                Err(error) => match rejection(&error) {
-                    // Recorded durably before the caller can commit an offset past it.
-                    Some(reason) => outcomes[index] = self.reject(record, &reason).await?,
-                    None => return Err(error),
-                },
-            }
-        }
-        let stored = self.persist_prepared_batch(batch, false).await?;
-        for (index, outcome) in indexes.into_iter().zip(stored) {
-            outcomes[index] = outcome;
-        }
-        Ok(outcomes)
+        let sources = records.iter().map(Source::kafka).collect::<Vec<_>>();
+        self.persist_sources(&sources, false).await
     }
 }
 
@@ -690,5 +759,20 @@ impl JournalRows {
         .execute(&mut **transaction)
         .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_certain_difference_counts_as_below() {
+        assert!(is_below("0", "189.5"));
+        assert!(is_below("1.01", "1.02"));
+        assert!(!is_below("1.02", "1.01"));
+        assert!(!is_below("1.0", "1"));
+        assert!(!is_below("1.0000000000000000001", "1.0000000000000000002"));
+        assert!(!is_below("not-a-price", "1"));
     }
 }

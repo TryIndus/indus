@@ -46,8 +46,8 @@ impl EventPublisher for PostgresPublisher {
             }
             // The database was not reached or did not answer, so the caller retries the batch.
             Err(error) if error.is_unreachable() => return Err(error.into()),
-            // One invalid event fails the whole batch. Persisting individually keeps the valid
-            // events ahead of it and reports the event that is at fault.
+            // One event the database cannot hold fails the whole batch. Persisting individually
+            // stores the others and records that one as rejected.
             Err(error) => {
                 warn!(%error, count = events.len(), "batch was refused; persisting events individually");
             }
