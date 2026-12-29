@@ -92,6 +92,33 @@ describe('market stream adapter', () => {
     expect(request).toHaveBeenCalledTimes(1)
   })
 
+  it('keeps retrying when the access token cannot be refreshed', async () => {
+    const accessToken = vi.fn().mockRejectedValueOnce(new Error('network down')).mockResolvedValue('token')
+    const request = vi.fn().mockResolvedValue(openStream())
+    const statuses: string[] = []
+    const unsubscribe = createMarketStream('https://stream.example', accessToken, request)
+      .subscribe('AAPL', () => undefined, status => statuses.push(status))
+
+    await vi.waitFor(() => expect(statuses).toEqual(['reconnecting', 'live']), { timeout: 2_000 })
+    unsubscribe()
+  })
+
+  it('replaces a connection that goes silent', async () => {
+    vi.useFakeTimers()
+    try {
+      const request = vi.fn().mockImplementation(async () => openStream(': heartbeat\n\n'))
+      const unsubscribe = createMarketStream('https://stream.example', async () => 'token', request)
+        .subscribe('AAPL', () => undefined)
+      await vi.advanceTimersByTimeAsync(44_000)
+      expect(request).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(3_000)
+      expect(request).toHaveBeenCalledTimes(2)
+      unsubscribe()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('rejects malformed symbols before obtaining credentials', () => {
     const accessToken = vi.fn()
     expect(() => createMarketStream('https://stream.example', accessToken, vi.fn())
@@ -102,6 +129,13 @@ describe('market stream adapter', () => {
 
 function eventPayload(id: string, symbol: string, payload: Record<string, unknown>) {
   return JSON.stringify({ id, symbol, observed_at: '2026-08-05T12:00:00Z', payload })
+}
+
+/** A connection that stays open after its first bytes. */
+function openStream(text = '') {
+  return new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode(text)) },
+  }), { status: 200, headers: { 'content-type': 'text/event-stream' } })
 }
 
 function sseResponse(chunks: string[]) {
