@@ -100,3 +100,13 @@ test('only images that neither the current nor the previous release uses are rem
   writeFileSync(join(directory, 'previous-release.env'), 'WEB_IMAGE=r/indus-optimized/web:old\nMARKET_DATA_IMAGE=r/indus-optimized/market-data:gone\n');
   assert.equal(removed(), 'id-older');
 });
+
+test('the deploy step sends every host file that a release installs', () => {
+  const workflow = readFileSync(fileURLToPath(new URL('../../.github/workflows/optimized-application.yml', import.meta.url)), 'utf8');
+  const step = workflow.split(/^      - /m).find((candidate) => candidate.includes('indus-optimized-reviewed-release'));
+  const sent = [...step.matchAll(/echo '\$(\w+_b64)' \| base64 -d \| sudo tee \/opt\/indus-optimized\/([\w.-]+)/g)];
+  for (const [, variable] of sent) assert.match(step, new RegExp(`^\\s+${variable}="\\$\\(base64 < `, 'm'), variable);
+  const files = sent.map(([, , file]) => file);
+  const units = [...installer.matchAll(/\$release_dir\/([\w-]+\.(?:service|timer))/g)].map(([, file]) => file);
+  for (const file of [...units, 'report-health.sh', 'compose.yaml', 'release.env']) assert.ok(files.includes(file), file);
+});
