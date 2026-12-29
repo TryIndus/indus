@@ -56,9 +56,7 @@ const JOURNAL_LOCK: &str =
 /// than any statement is allowed to run in production.
 const ANSWER_LIMIT: Duration = Duration::from_secs(45);
 
-async fn answered<T>(
-    work: impl Future<Output = Result<T, StoreError>>,
-) -> Result<T, StoreError> {
+async fn answered<T>(work: impl Future<Output = Result<T, StoreError>>) -> Result<T, StoreError> {
     tokio::time::timeout(ANSWER_LIMIT, work)
         .await
         .unwrap_or(Err(StoreError::Timeout))

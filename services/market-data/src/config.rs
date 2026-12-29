@@ -336,7 +336,10 @@ mod tests {
             environment.set("MARKET_RETENTION_DAYS", days);
             assert!(matches!(
                 Config::from_env(),
-                Err(ConfigError::Invalid { name: "MARKET_RETENTION_DAYS", .. })
+                Err(ConfigError::Invalid {
+                    name: "MARKET_RETENTION_DAYS",
+                    ..
+                })
             ));
         }
     }

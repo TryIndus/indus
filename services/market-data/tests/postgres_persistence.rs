@@ -606,10 +606,11 @@ async fn retention_removes_only_expired_rows_and_works_through_a_backlog() {
         "direct_event_journal",
         "rejected_events",
     ] {
-        let left = sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) FROM market_data.{table}"))
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let left =
+            sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) FROM market_data.{table}"))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(left, 1, "{table}");
     }
     let expired_partition =

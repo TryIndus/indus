@@ -80,10 +80,7 @@ impl Client {
             .unwrap();
         let mut socket = accept_async(stream).await.unwrap();
         for _ in 0..2 {
-            assert!(matches!(
-                socket.next().await,
-                Some(Ok(Message::Text(_)))
-            ));
+            assert!(matches!(socket.next().await, Some(Ok(Message::Text(_)))));
         }
         socket
     }

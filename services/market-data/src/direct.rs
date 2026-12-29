@@ -45,8 +45,7 @@ impl EventPublisher for PostgresPublisher {
             }
         }
         for event in events {
-            self.metrics
-                .record(self.store.persist_direct(event).await?);
+            self.metrics.record(self.store.persist_direct(event).await?);
         }
         Ok(())
     }
