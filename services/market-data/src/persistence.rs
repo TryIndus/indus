@@ -62,8 +62,11 @@ async fn answered<T>(work: impl Future<Output = Result<T, StoreError>>) -> Resul
         .unwrap_or(Err(StoreError::Timeout))
 }
 
-/// Raw quotes are kept no longer than this, in their table and in the journal that repeats them.
+/// Raw quotes are kept no longer than this.
 const RAW_QUOTE_DAYS: u32 = 30;
+/// The journal repeats every stored event, and only live streams read it, from its newest rows. It
+/// is the largest table, so it keeps just enough to look into a recent problem.
+const JOURNAL_DAYS: u32 = 3;
 /// Rows removed by one statement. A whole day of events in one statement outlasts the database's
 /// statement timeout, so it would fail every day while the tables keep growing.
 const EXPIRY_BATCH: u64 = 5_000;
@@ -201,10 +204,9 @@ impl PostgresStore {
     /// the rest for the next run.
     pub async fn run_retention(&self, retention_days: u32) -> Result<(), StoreError> {
         self.ensure_partitions().await?;
-        let raw_quote_days = retention_days.min(RAW_QUOTE_DAYS);
         for (table, column, days) in [
             ("bars", "window_start", retention_days),
-            ("quotes", "observed_at", raw_quote_days),
+            ("quotes", "observed_at", retention_days.min(RAW_QUOTE_DAYS)),
             ("feed_measurements", "measured_at", retention_days),
         ] {
             self.drop_expired_partitions(table, days).await?;
@@ -226,7 +228,7 @@ impl PostgresStore {
                SELECT sequence FROM market_data.direct_event_journal \
                WHERE recorded_at < now() - make_interval(days => $1) \
                ORDER BY recorded_at LIMIT $2)",
-            raw_quote_days,
+            retention_days.min(JOURNAL_DAYS),
         )
         .await?;
         // Identities outlast the data they protect from being stored twice.

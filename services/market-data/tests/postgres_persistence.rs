@@ -590,6 +590,14 @@ async fn retention_removes_only_expired_rows_and_works_through_a_backlog() {
            VALUES (gen_random_uuid(), 'market.quotes.v1', now());
          INSERT INTO market_data.direct_event_journal (event_id, occurred_at, topic, payload, recorded_at)
            SELECT event_id, occurred_at, topic, '', consumed_at FROM market_data.consumed_events;
+         WITH quote AS (
+           INSERT INTO market_data.quotes (event_id, symbol, asset_class, observed_at, bid_price,
+               ask_price, bid_size, ask_size, provider_sequence, occurred_at)
+             VALUES (gen_random_uuid(), 'MSFT', 'equity', now() - interval '4 days', 1, 2, 1, 1, 0,
+               now() - interval '4 days')
+             RETURNING event_id, occurred_at)
+         INSERT INTO market_data.direct_event_journal (event_id, occurred_at, topic, payload, recorded_at)
+           SELECT event_id, occurred_at, 'market.quotes.v1', '', occurred_at FROM quote;
          INSERT INTO market_data.rejected_events (event_id, topic, reason, payload, rejected_at)
            VALUES ('old', 'market.quotes.v1', 'test', '', now() - interval '200 days'),
                   ('new', 'market.quotes.v1', 'test', '', now());",
@@ -600,18 +608,19 @@ async fn retention_removes_only_expired_rows_and_works_through_a_backlog() {
 
     store.run_retention(90).await.unwrap();
 
-    for table in [
-        "quotes",
-        "consumed_events",
-        "direct_event_journal",
-        "rejected_events",
+    // The quote from four days ago stays, and only its copy in the journal is gone.
+    for (table, expected) in [
+        ("quotes", 2),
+        ("consumed_events", 1),
+        ("direct_event_journal", 1),
+        ("rejected_events", 1),
     ] {
         let left =
             sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) FROM market_data.{table}"))
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_eq!(left, 1, "{table}");
+        assert_eq!(left, expected, "{table}");
     }
     let expired_partition =
         sqlx::query_scalar::<_, bool>("SELECT to_regclass('market_data.quotes_2020_01') IS NULL")

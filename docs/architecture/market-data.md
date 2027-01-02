@@ -28,7 +28,7 @@ Every index on event data leads with time, or with symbol and time. Event IDs ar
 
 The market-data writer owns its schema, while public schema and object privileges are revoked.
 
-Retention runs in the background at startup and daily, and its failure never stops ingestion. Bars, feed measurements, and rejected events follow `MARKET_RETENTION_DAYS`; raw quotes, including their copies in the journal, are capped at 30 days. Bars, quotes, and feed measurements expire by dropping a monthly partition once every row in it has expired, so they can stay up to a month longer. Other tables expire in batches of 5,000 rows, because a statement that removes a whole day outlasts the production database's 30-second statement timeout. Consumed event identities remain seven days longer to protect the replay boundary. Archive required production data to S3 before shortening retention or dropping a partition.
+Retention runs in the background at startup and daily, and its failure never stops ingestion. Bars, feed measurements, and rejected events follow `MARKET_RETENTION_DAYS`; raw quotes are capped at 30 days. The journal, which repeats every stored event for live streams, is capped at 3 days. Bars, quotes, and feed measurements expire by dropping a monthly partition once every row in it has expired, so they can stay up to a month longer. Other tables expire in batches of 5,000 rows, because a statement that removes a whole day outlasts the production database's 30-second statement timeout. Consumed event identities remain seven days longer to protect the replay boundary. Archive required production data to S3 before shortening retention or dropping a partition.
 
 ## Streaming and authentication
 
