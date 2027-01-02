@@ -448,8 +448,12 @@ resource "aws_sns_topic" "alerts" {
 }
 data "aws_iam_policy_document" "alert_publish" {
   statement {
-    effect    = "Allow"
-    actions   = ["sns:*"]
+    effect = "Allow"
+    # SNS refuses a wildcard action in a topic policy.
+    actions = [
+      "sns:AddPermission", "sns:DeleteTopic", "sns:GetTopicAttributes", "sns:ListSubscriptionsByTopic",
+      "sns:Publish", "sns:RemovePermission", "sns:SetTopicAttributes", "sns:Subscribe",
+    ]
     resources = [aws_sns_topic.alerts.arn]
     principals {
       type        = "AWS"
