@@ -1,15 +1,18 @@
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 
 use chrono::Utc;
 use serde::Serialize;
+
+use crate::provider::FeedKind;
 
 #[derive(Debug, Default)]
 pub struct ServiceHealth {
     database_ready: AtomicBool,
     kafka_ready: AtomicBool,
     postgres_transport: AtomicBool,
-    upstream_required: AtomicBool,
-    upstream_connected: AtomicBool,
+    /// One bit per feed. The feeds connect separately, so one must not report for the other.
+    required_feeds: AtomicU8,
+    connected_feeds: AtomicU8,
     last_upstream_event: AtomicI64,
     shutting_down: AtomicBool,
 }
@@ -37,12 +40,28 @@ impl ServiceHealth {
         self.postgres_transport.store(value, Ordering::Relaxed);
     }
 
-    pub fn set_upstream_required(&self, value: bool) {
-        self.upstream_required.store(value, Ordering::Relaxed);
+    pub fn require_feed(&self, feed: FeedKind) {
+        self.required_feeds.fetch_or(feed.bit(), Ordering::Relaxed);
     }
 
-    pub fn set_upstream_connected(&self, value: bool) {
-        self.upstream_connected.store(value, Ordering::Relaxed);
+    pub fn set_feed_connected(&self, feed: FeedKind, value: bool) {
+        if value {
+            self.connected_feeds.fetch_or(feed.bit(), Ordering::Relaxed);
+        } else {
+            self.connected_feeds
+                .fetch_and(!feed.bit(), Ordering::Relaxed);
+        }
+    }
+
+    pub fn feed_connected(&self, feed: FeedKind) -> bool {
+        self.connected_feeds.load(Ordering::Relaxed) & feed.bit() != 0
+    }
+
+    /// Required feeds that are not subscribed right now.
+    pub fn disconnected_feeds(&self) -> u32 {
+        let required = self.required_feeds.load(Ordering::Relaxed);
+        let connected = self.connected_feeds.load(Ordering::Relaxed);
+        (required & !connected).count_ones()
     }
 
     pub fn record_upstream_event(&self) {
@@ -58,14 +77,14 @@ impl ServiceHealth {
         !self.shutting_down.load(Ordering::Relaxed)
     }
 
+    /// Whether requests can be served. The provider is reported but not required: without it streams
+    /// still open and say that prices are stale, and restarting or hiding the service cannot help.
     pub fn readiness(&self) -> Readiness {
         let database = self.database_ready.load(Ordering::Relaxed);
         let kafka = self.kafka_ready.load(Ordering::Relaxed);
         let postgres_transport = self.postgres_transport.load(Ordering::Relaxed);
-        let required = self.upstream_required.load(Ordering::Relaxed);
-        let upstream = self.upstream_connected.load(Ordering::Relaxed);
         Readiness {
-            ready: database && kafka && (!required || upstream) && self.is_live(),
+            ready: database && kafka && self.is_live(),
             database: state(database),
             kafka: if postgres_transport {
                 "disabled"
@@ -78,10 +97,10 @@ impl ServiceHealth {
             } else {
                 "kafka"
             },
-            upstream: if !required {
+            upstream: if self.required_feeds.load(Ordering::Relaxed) == 0 {
                 "disabled"
             } else {
-                state(upstream)
+                state(self.upstream_connected())
             },
         }
     }
@@ -93,8 +112,9 @@ impl ServiceHealth {
         }
     }
 
+    /// True when at least one feed is required and every required feed is subscribed.
     pub fn upstream_connected(&self) -> bool {
-        self.upstream_connected.load(Ordering::Relaxed)
+        self.required_feeds.load(Ordering::Relaxed) != 0 && self.disconnected_feeds() == 0
     }
 }
 
@@ -107,7 +127,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn readiness_requires_every_configured_dependency() {
+    fn readiness_requires_the_database_and_transport_but_only_reports_the_provider() {
         let health = ServiceHealth::default();
 
         let initial = health.readiness();
@@ -120,13 +140,36 @@ mod tests {
         health.set_kafka_ready(true);
         assert!(health.readiness().ready);
 
-        health.set_upstream_required(true);
-        assert!(!health.readiness().ready);
+        health.require_feed(FeedKind::Equity);
+        assert!(health.readiness().ready);
         assert_eq!(health.readiness().upstream, "unavailable");
 
-        health.set_upstream_connected(true);
-        assert!(health.readiness().ready);
+        health.set_feed_connected(FeedKind::Equity, true);
+        assert_eq!(health.readiness().upstream, "ready");
         assert!(health.upstream_connected());
+
+        health.set_kafka_ready(false);
+        assert!(!health.readiness().ready);
+    }
+
+    #[test]
+    fn a_connected_feed_does_not_hide_a_disconnected_one() {
+        let health = ServiceHealth::default();
+        assert!(!health.upstream_connected());
+        health.require_feed(FeedKind::Equity);
+        health.require_feed(FeedKind::Crypto);
+        assert_eq!(health.disconnected_feeds(), 2);
+
+        health.set_feed_connected(FeedKind::Crypto, true);
+        assert_eq!(health.disconnected_feeds(), 1);
+        assert!(!health.upstream_connected());
+
+        health.set_feed_connected(FeedKind::Equity, true);
+        assert!(health.upstream_connected());
+
+        health.set_feed_connected(FeedKind::Equity, false);
+        assert_eq!(health.disconnected_feeds(), 1);
+        assert_eq!(health.readiness().upstream, "unavailable");
     }
 
     #[test]

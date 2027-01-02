@@ -49,7 +49,7 @@ jobs:
           docker build --target proxy-runtime --tag indus-optimized-proxy:ci --file infra/optimized/images/web/Dockerfile .
           docker run --rm --env INDUS_HOSTNAME=optimized.example.com indus-optimized-proxy:ci caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
           node --test scripts/optimized/*.test.mjs
-          bash -n scripts/optimized/install-release.sh infra/optimized/runtime/bootstrap.sh
+          for script in scripts/optimized/install-release.sh infra/optimized/runtime/bootstrap.sh infra/optimized/runtime/report-health.sh; do bash -n "$script"; done
       - name: Check that application containers can reach Valkey
         shell: bash
         run: |

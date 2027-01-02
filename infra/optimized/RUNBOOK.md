@@ -186,7 +186,23 @@ record provides no automatic Vercel failover.
 
 ## Monitoring
 
-`enable_supplementary_monitoring` defaults to `false`. Basic EC2/RDS metrics,
+Three alarms are always on: no new prices, a disconnected price feed, and the
+site not answering. The [market-data runbook](../../docs/runbooks/market-data.md#production-alarms)
+explains each one.
+
+1. Set `alert_email_addresses` in the private variables and apply a reviewed
+   plan. A plan warns when it is empty.
+2. Confirm the subscription email that AWS sends to each address.
+3. Deploy a release, which installs the reporting timer on the host. Until then
+   the alarms report missing readings.
+4. Test delivery, which sends one alert and one recovery email:
+
+   ```bash
+   aws cloudwatch set-alarm-state --alarm-name indus-optimized-price-age \
+     --state-value ALARM --state-reason 'Delivery test'
+   ```
+
+`enable_supplementary_monitoring` adds more and defaults to `false`. Basic EC2/RDS metrics,
 RDS backups, bounded Docker logs, and SSM remain available. Check health and
 spend directly while notifications are disabled.
 
@@ -202,6 +218,6 @@ spend directly while notifications are disabled.
 3. Verify the CloudWatch agent state. When enabled, confirm SNS subscriptions
    and test alarm delivery. Reconciliation does not restart the application.
 
-The flag controls CloudWatch alarms and agent metrics, SNS, RDS events and
-Performance Insights, an HTTPS health check, and budget notifications. A later
+The flag controls host and database alarms, agent metrics, RDS events and
+Performance Insights, an external HTTPS health check, and budget notifications. A later
 application start also reconciles the agent setting.

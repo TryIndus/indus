@@ -151,7 +151,9 @@ else
   start_service() {
     "${compose[@]}" up -d market-data >> "$MDLOAD_RUN_DIR/startup.log" 2>&1
     for ((attempt=0; attempt<90; attempt++)); do
-      if curl -fsS http://127.0.0.1:28081/health/ready > "$MDLOAD_RUN_DIR/ready.json" 2>/dev/null; then return; fi
+      # Readiness does not wait for the feeds, and events sent before they subscribe are lost.
+      if curl -fsS http://127.0.0.1:28081/health/ready 2>/dev/null > "$MDLOAD_RUN_DIR/ready.json" \
+        && jq -e '.upstream == "ready"' "$MDLOAD_RUN_DIR/ready.json" >/dev/null; then return; fi
       sleep 1
     done
     echo "market-data did not become ready; see $MDLOAD_RUN_DIR/containers.log" >&2; exit 1

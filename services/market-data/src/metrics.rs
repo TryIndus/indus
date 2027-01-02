@@ -1,7 +1,10 @@
+use chrono::Utc;
 use prometheus::{
     Encoder, Histogram, HistogramOpts, IntCounter, IntGauge, Opts, Registry, TextEncoder,
 };
 use thiserror::Error;
+
+use crate::persistence::PersistOutcome;
 
 #[derive(Clone, Debug)]
 pub struct Metrics {
@@ -22,6 +25,10 @@ pub struct Metrics {
     pub persisted: IntCounter,
     pub duplicates: IntCounter,
     pub rejected: IntCounter,
+    pub malformed: IntCounter,
+    /// Unix time of the newest stored event. The price alarm is raised from its age.
+    pub last_stored: IntGauge,
+    pub feeds_disconnected: IntGauge,
     pub active_streams: IntGauge,
     pub stream_lagged_events: IntCounter,
     pub upstream_reconnects: IntCounter,
@@ -54,6 +61,18 @@ impl Metrics {
             "Idempotently ignored events",
         )?;
         let rejected = counter("market_rejected_events_total", "Explicitly rejected events")?;
+        let malformed = counter(
+            "market_malformed_events_total",
+            "Provider events skipped because they could not be read",
+        )?;
+        let last_stored = IntGauge::with_opts(Opts::new(
+            "market_last_stored_timestamp_seconds",
+            "Unix time at which the newest event was stored",
+        ))?;
+        let feeds_disconnected = IntGauge::with_opts(Opts::new(
+            "market_feeds_disconnected",
+            "Configured provider feeds that are not subscribed",
+        ))?;
         let active_streams = IntGauge::with_opts(Opts::new(
             "market_active_streams",
             "Currently authenticated SSE streams",
@@ -71,6 +90,9 @@ impl Metrics {
         registry.register(Box::new(persisted.clone()))?;
         registry.register(Box::new(duplicates.clone()))?;
         registry.register(Box::new(rejected.clone()))?;
+        registry.register(Box::new(malformed.clone()))?;
+        registry.register(Box::new(last_stored.clone()))?;
+        registry.register(Box::new(feeds_disconnected.clone()))?;
         registry.register(Box::new(active_streams.clone()))?;
         registry.register(Box::new(stream_lagged_events.clone()))?;
         registry.register(Box::new(upstream_reconnects.clone()))?;
@@ -160,10 +182,24 @@ impl Metrics {
             persisted,
             duplicates,
             rejected,
+            malformed,
+            last_stored,
+            feeds_disconnected,
             active_streams,
             stream_lagged_events,
             upstream_reconnects,
         })
+    }
+
+    pub fn record(&self, outcome: PersistOutcome) {
+        match outcome {
+            PersistOutcome::Stored => {
+                self.persisted.inc();
+                self.last_stored.set(Utc::now().timestamp());
+            }
+            PersistOutcome::Duplicate => self.duplicates.inc(),
+            PersistOutcome::Rejected => self.rejected.inc(),
+        }
     }
 
     pub fn encode(&self) -> Result<String, MetricsError> {
@@ -180,6 +216,16 @@ fn counter(name: &str, help: &str) -> Result<IntCounter, prometheus::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_stored_event_makes_prices_current() {
+        let metrics = Metrics::new().unwrap();
+        metrics.record(PersistOutcome::Duplicate);
+        metrics.record(PersistOutcome::Rejected);
+        assert_eq!(metrics.last_stored.get(), 0);
+        metrics.record(PersistOutcome::Stored);
+        assert!(metrics.last_stored.get() > 0);
+    }
 
     #[test]
     fn pipeline_observations_are_registered_and_shared_across_clones() {

@@ -9,11 +9,12 @@ use crate::{
     health::ServiceHealth,
     kafka::{EventPublisher, KafkaError},
     metrics::Metrics,
-    persistence::{PersistOutcome, PostgresStore, StoreError},
+    persistence::{PostgresStore, StoreError},
     streaming::{FANOUT_YIELD, StreamHub},
 };
 
 const JOURNAL_PAGE: usize = 1000;
+const JOURNAL_RETRY: Duration = Duration::from_secs(1);
 
 pub struct PostgresPublisher {
     store: Arc<PostgresStore>,
@@ -24,14 +25,6 @@ impl PostgresPublisher {
     pub fn new(store: Arc<PostgresStore>, metrics: Metrics) -> Self {
         Self { store, metrics }
     }
-
-    fn count(&self, outcome: PersistOutcome) {
-        match outcome {
-            PersistOutcome::Stored => self.metrics.persisted.inc(),
-            PersistOutcome::Duplicate => self.metrics.duplicates.inc(),
-            PersistOutcome::Rejected => self.metrics.rejected.inc(),
-        }
-    }
 }
 
 #[async_trait]
@@ -40,7 +33,7 @@ impl EventPublisher for PostgresPublisher {
         match self.store.persist_direct_batch(events).await {
             Ok(outcomes) => {
                 for outcome in outcomes {
-                    self.count(outcome);
+                    self.metrics.record(outcome);
                 }
                 return Ok(());
             }
@@ -53,7 +46,7 @@ impl EventPublisher for PostgresPublisher {
             }
         }
         for event in events {
-            self.count(self.store.persist_direct(event).await?);
+            self.metrics.record(self.store.persist_direct(event).await?);
         }
         Ok(())
     }
@@ -78,9 +71,13 @@ pub async fn run_journal_fanout(
             _ = polling.tick() => {
                 let rows = match store.journal_after(cursor, JOURNAL_PAGE as i64).await {
                     Ok(rows) => rows,
+                    // The cursor is kept. Starting over would send old prices again as if they were
+                    // new, and skip any that no longer fit in the replay buffer.
                     Err(error) => {
                         health.set_kafka_ready(false);
-                        return Err(error);
+                        warn!(%error, "journal could not be read; retrying from the same position");
+                        polling.reset_after(JOURNAL_RETRY);
+                        continue;
                     }
                 };
                 if rows.len() == JOURNAL_PAGE {

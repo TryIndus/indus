@@ -50,6 +50,31 @@ pub struct AlpacaConfig {
     pub stock_ws_url: String,
     pub crypto_ws_url: String,
     pub symbols: Vec<String>,
+    pub limits: FeedLimits,
+}
+
+/// How long a provider connection may leave its state unknown.
+#[derive(Clone, Copy, Debug)]
+pub struct FeedLimits {
+    /// Time to connect and confirm the subscription.
+    pub subscribe: Duration,
+    /// A feed can be quiet for hours, so its connection is probed instead of judged by its events.
+    pub ping_interval: Duration,
+    /// Time without any frame, including replies to pings, before the connection counts as dead.
+    pub silence: Duration,
+    /// Time a connection must last before the next failure is retried without a growing delay.
+    pub stable: Duration,
+}
+
+impl Default for FeedLimits {
+    fn default() -> Self {
+        Self {
+            subscribe: Duration::from_secs(15),
+            ping_interval: Duration::from_secs(20),
+            silence: Duration::from_secs(90),
+            stable: Duration::from_secs(60),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +138,14 @@ impl Config {
             });
         }
 
+        let retention_days = parse("MARKET_RETENTION_DAYS", 90)?;
+        if !(7..=3650).contains(&retention_days) {
+            return Err(ConfigError::Invalid {
+                name: "MARKET_RETENTION_DAYS",
+                reason: "expected 7 to 3650".into(),
+            });
+        }
+
         Ok(Self {
             bind_addr: parse_with_default("MARKET_BIND_ADDR", "0.0.0.0:8081")?,
             database_url: required("DATABASE_URL")?,
@@ -137,6 +170,7 @@ impl Config {
                     "wss://stream.data.alpaca.markets/v1beta3/crypto/us".into()
                 }),
                 symbols,
+                limits: FeedLimits::default(),
             },
             stream: StreamConfig {
                 stale_after: Duration::from_secs(parse("MARKET_STALE_AFTER_SECONDS", 30)?),
@@ -146,7 +180,7 @@ impl Config {
                 max_per_user: parse("MARKET_MAX_STREAMS_PER_USER", 5)?,
                 max_global: parse("MARKET_MAX_STREAMS_GLOBAL", 2_000)?,
             },
-            retention_days: parse("MARKET_RETENTION_DAYS", 90)?,
+            retention_days,
             allowed_origins: env::var("MARKET_ALLOWED_ORIGINS")
                 .unwrap_or_else(|_| "http://127.0.0.1:14173".into())
                 .split(',')
@@ -296,6 +330,21 @@ mod tests {
         );
         environment.set("MARKET_INGESTION_ENABLED", "false");
         environment
+    }
+
+    #[test]
+    fn retention_that_would_erase_recent_prices_is_refused() {
+        let environment = required_environment();
+        for days in ["0", "6", "3651"] {
+            environment.set("MARKET_RETENTION_DAYS", days);
+            assert!(matches!(
+                Config::from_env(),
+                Err(ConfigError::Invalid {
+                    name: "MARKET_RETENTION_DAYS",
+                    ..
+                })
+            ));
+        }
     }
 
     #[test]

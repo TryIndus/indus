@@ -17,6 +17,9 @@ const liveEventSchema = z.object({
   payload: z.record(z.string(), z.unknown()),
 })
 
+// The server sends something at least every 15 seconds, so a longer silence is a dead connection.
+const SILENCE_LIMIT_MS = 45_000
+
 export function createMarketStream(baseUrl: string, accessToken: () => Promise<string | null>, request: typeof fetch = fetch): MarketStream {
   const endpoint = baseUrl.replace(/\/$/, '')
   return {
@@ -30,13 +33,14 @@ export function createMarketStream(baseUrl: string, accessToken: () => Promise<s
       async function connect() {
         let attempt = 0
         while (!controller.signal.aborted) {
-          const token = await accessToken()
-          if (!token) {
-            onStatus?.('unauthorized')
-            return
-          }
-          onStatus?.(attempt === 0 ? 'connecting' : 'reconnecting')
           try {
+            const token = await accessToken()
+            if (controller.signal.aborted) return
+            if (!token) {
+              onStatus?.('unauthorized')
+              return
+            }
+            onStatus?.(attempt === 0 ? 'connecting' : 'reconnecting')
             const headers = new Headers({ Accept: 'text/event-stream', Authorization: `Bearer ${token}` })
             if (lastEventId) headers.set('Last-Event-ID', lastEventId)
             const response = await request(`${endpoint}/v1/streams/${encodeURIComponent(symbol)}`, {
@@ -85,7 +89,9 @@ async function* decodeSse(body: ReadableStream<Uint8Array>, signal: AbortSignal)
   let buffer = ''
   try {
     while (!signal.aborted) {
-      const { value, done } = await reader.read()
+      // Cancelling ends the read below, and the caller then reconnects.
+      const silence = setTimeout(() => void reader.cancel().catch(() => undefined), SILENCE_LIMIT_MS)
+      const { value, done } = await reader.read().finally(() => clearTimeout(silence))
       buffer += decoder.decode(value, { stream: !done }).replaceAll('\r\n', '\n')
       let boundary = buffer.indexOf('\n\n')
       while (boundary >= 0) {

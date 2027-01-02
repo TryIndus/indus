@@ -556,6 +556,128 @@ async fn a_populated_database_upgrades_and_still_recognizes_earlier_events() {
 }
 
 #[tokio::test]
+async fn retention_removes_only_expired_rows_and_works_through_a_backlog() {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("skipping PostgreSQL integration test: TEST_DATABASE_URL is unset");
+        return;
+    };
+    // Expiry covers whole tables, so it runs on a database that no other test uses.
+    let admin = sqlx::PgPool::connect(&database_url).await.unwrap();
+    let name = format!("retention_{}", std::process::id());
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let mut url = url::Url::parse(&database_url).unwrap();
+    url.set_path(&name);
+    let store = PostgresStore::connect(url.as_str()).await.unwrap();
+    let pool = sqlx::PgPool::connect(url.as_str()).await.unwrap();
+    assert_eq!(store.last_stored_at().await.unwrap(), None);
+
+    // More expired rows than one statement removes, and one recent row in every table.
+    sqlx::raw_sql(
+        "CREATE TABLE market_data.quotes_2020_01 PARTITION OF market_data.quotes
+           FOR VALUES FROM ('2020-01-01') TO ('2020-02-01');
+         INSERT INTO market_data.quotes (event_id, symbol, asset_class, observed_at, bid_price,
+             ask_price, bid_size, ask_size, provider_sequence, occurred_at)
+           SELECT gen_random_uuid(), 'AAPL', 'equity', ts, 1, 2, 1, 1, 0, ts
+           FROM unnest(ARRAY['2020-01-15', '2019-01-15', now()::text]::timestamptz[]) AS ts;
+         INSERT INTO market_data.consumed_events (event_id, topic, occurred_at, consumed_at)
+           SELECT gen_random_uuid(), 'market.quotes.v1', ts, ts
+           FROM generate_series(1, 12000) AS n,
+             LATERAL (SELECT now() - interval '200 days' + n * interval '1 second' AS ts) AS times;
+         INSERT INTO market_data.consumed_events (event_id, topic, occurred_at)
+           VALUES (gen_random_uuid(), 'market.quotes.v1', now());
+         INSERT INTO market_data.direct_event_journal (event_id, occurred_at, topic, payload, recorded_at)
+           SELECT event_id, occurred_at, topic, '', consumed_at FROM market_data.consumed_events;
+         WITH quote AS (
+           INSERT INTO market_data.quotes (event_id, symbol, asset_class, observed_at, bid_price,
+               ask_price, bid_size, ask_size, provider_sequence, occurred_at)
+             VALUES (gen_random_uuid(), 'MSFT', 'equity', now() - interval '4 days', 1, 2, 1, 1, 0,
+               now() - interval '4 days')
+             RETURNING event_id, occurred_at),
+         identity AS (
+           INSERT INTO market_data.consumed_events (event_id, topic, occurred_at, consumed_at)
+             SELECT event_id, 'market.quotes.v1', occurred_at, occurred_at FROM quote)
+         INSERT INTO market_data.direct_event_journal (event_id, occurred_at, topic, payload, recorded_at)
+           SELECT event_id, occurred_at, 'market.quotes.v1', '', occurred_at FROM quote;
+         INSERT INTO market_data.rejected_events (event_id, topic, reason, payload, rejected_at)
+           VALUES ('old', 'market.quotes.v1', 'test', '', now() - interval '200 days'),
+                  ('new', 'market.quotes.v1', 'test', '', now());",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    store.run_retention(90).await.unwrap();
+
+    // The quote from four days ago stays, and only its copy in the journal is gone.
+    for (table, expected) in [
+        ("quotes", 2),
+        ("consumed_events", 2),
+        ("direct_event_journal", 1),
+        ("rejected_events", 1),
+    ] {
+        let left =
+            sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) FROM market_data.{table}"))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(left, expected, "{table}");
+    }
+    let expired_partition =
+        sqlx::query_scalar::<_, bool>("SELECT to_regclass('market_data.quotes_2020_01') IS NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(expired_partition);
+    assert!(store.last_stored_at().await.unwrap().is_some());
+    store.run_retention(90).await.unwrap();
+
+    // A bar whose identity has expired is not stored twice, and does not fail its batch.
+    let bar = unique_events("replayed").remove(0);
+    for batch in [false, true, false] {
+        sqlx::raw_sql(
+            "DELETE FROM market_data.direct_event_journal; DELETE FROM market_data.consumed_events",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        if batch {
+            store
+                .persist_direct_batch(std::slice::from_ref(&bar))
+                .await
+                .unwrap();
+        } else {
+            store.persist_direct(&bar).await.unwrap();
+        }
+        let bars = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM market_data.bars")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(bars, 1);
+    }
+
+    // A step that cannot run does not keep the journal from being expired.
+    sqlx::raw_sql(
+        "UPDATE market_data.direct_event_journal SET recorded_at = now() - interval '4 days';
+         ALTER TABLE market_data.bars RENAME TO hidden",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    store.run_retention(90).await.unwrap_err();
+    assert_eq!(journal_end(&pool).await, 0);
+
+    drop(store);
+    pool.close().await;
+    sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn journal_fanout_reads_a_backlog_without_waiting_between_pages() {
     let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
         eprintln!("skipping PostgreSQL integration test: TEST_DATABASE_URL is unset");
@@ -595,6 +717,73 @@ async fn journal_fanout_reads_a_backlog_without_waiting_between_pages() {
     assert!(started.elapsed() < Duration::from_millis(2200));
     shutdown.send(true).unwrap();
     fanout.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_journal_failure_does_not_repeat_or_skip_live_prices() {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("skipping PostgreSQL integration test: TEST_DATABASE_URL is unset");
+        return;
+    };
+    // The journal is made unavailable, so this runs on a database that no other test uses.
+    let admin = sqlx::PgPool::connect(&database_url).await.unwrap();
+    let name = format!("journal_failure_{}", std::process::id());
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let mut url = url::Url::parse(&database_url).unwrap();
+    url.set_path(&name);
+    let store = Arc::new(PostgresStore::connect(url.as_str()).await.unwrap());
+    let pool = sqlx::PgPool::connect(url.as_str()).await.unwrap();
+    let hub = Arc::new(StreamHub::new(64, 64, Duration::from_secs(30)));
+    let health = Arc::new(ServiceHealth::default());
+    let (shutdown, receiver) = tokio::sync::watch::channel(false);
+
+    let template = unique_events("failure").remove(1);
+    let event = |label: &str| with_id(&template, label);
+    let mut prices = hub.subscribe(template.symbol(), None).receiver;
+    let fanout = tokio::spawn(run_journal_fanout(
+        store.clone(),
+        hub.clone(),
+        health.clone(),
+        Metrics::new().unwrap(),
+        16,
+        receiver,
+    ));
+    let before = event("before");
+    store.persist_direct(&before).await.unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(5), prices.recv()).await;
+    assert_eq!(received.unwrap().unwrap().id, id(&before).to_string());
+
+    sqlx::query("ALTER TABLE market_data.direct_event_journal RENAME TO hidden")
+        .execute(&pool)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while health.readiness().transport == "ready" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    sqlx::query("ALTER TABLE market_data.hidden RENAME TO direct_event_journal")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let after = event("after");
+    store.persist_direct(&after).await.unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(5), prices.recv()).await;
+    assert_eq!(received.unwrap().unwrap().id, id(&after).to_string());
+
+    shutdown.send(true).unwrap();
+    fanout.await.unwrap().unwrap();
+    drop(store);
+    pool.close().await;
+    sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .unwrap();
 }
 
 /// One bar and one quote with IDs that no other test run uses.

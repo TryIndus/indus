@@ -30,7 +30,7 @@ use crate::{
     event::{BARS_TOPIC, NormalizedEvent, QUOTES_TOPIC},
     health::ServiceHealth,
     metrics::Metrics,
-    persistence::{EventStore, PersistOutcome},
+    persistence::EventStore,
 };
 
 /// Records persisted in one transaction. A crash can replay at most this many stored records, which
@@ -377,7 +377,7 @@ async fn store_and_commit<S: EventStore>(
         match outcome {
             Ok(outcomes) => {
                 for outcome in outcomes {
-                    count(metrics, outcome);
+                    metrics.record(outcome);
                 }
                 commit_offsets(consumer, records).await?;
                 return Ok(true);
@@ -418,7 +418,7 @@ async fn persist_until_stored<S: EventStore>(
         timer.observe_duration();
         match outcome {
             Ok(outcome) => {
-                count(metrics, outcome);
+                metrics.record(outcome);
                 return true;
             }
             Err(error) => {
@@ -435,14 +435,6 @@ async fn stopped_while_waiting(shutdown: &mut watch::Receiver<bool>) -> bool {
     tokio::select! {
         _ = time::sleep(Duration::from_secs(1)) => false,
         changed = shutdown.changed() => changed.is_err() || *shutdown.borrow(),
-    }
-}
-
-fn count(metrics: &Metrics, outcome: PersistOutcome) {
-    match outcome {
-        PersistOutcome::Stored => metrics.persisted.inc(),
-        PersistOutcome::Duplicate => metrics.duplicates.inc(),
-        PersistOutcome::Rejected => metrics.rejected.inc(),
     }
 }
 

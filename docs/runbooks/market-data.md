@@ -53,7 +53,24 @@ Replay is deterministic. Repeating the command produces the same event IDs, and 
 - `market_stream_lagged_events_total` increases: a client is slower than the bounded stream buffer. The client receives an explicit gap and should reconnect with `Last-Event-ID` or fetch a bounded snapshot.
 - rejected events increase (`market_rejected_events_total`): group `market_data.rejected_events` by `reason`. An ask below the bid can be a genuine crossed or one-sided quote. Investigate any other reason, or a sudden rise, as a contract or schema mismatch; the raw event stays in the table until `MARKET_RETENTION_DAYS` passes.
 
+- `health/ready` reports `upstream=unavailable`: a feed has no confirmed subscription. The log line `upstream feed failed` gives Alpaca's code and reason. Code 402 means wrong credentials; 406 means another process is using the same Alpaca account.
+- `market_malformed_events_total` increases: Alpaca sent an event the service could not read. Compare the field named in the log with Alpaca's current message format.
+
 Never log or paste tokens, Alpaca credentials, raw provider payloads, or MSK OAuth values into an incident record.
+
+## Production alarms
+
+The optimized host sends three readings to CloudWatch every minute (`infra/optimized/runtime/report-health.sh`). Each alarm emails `alert_email_addresses` when it starts and when it ends, and also starts when readings stop arriving.
+
+| Alarm | Starts when | First checks |
+| --- | --- | --- |
+| `indus-optimized-price-age` | No new price stored for 15 minutes | `docker compose ps`, then the market-data log for `publish failed`, then `/health/ready` |
+| `indus-optimized-price-feed` | A feed has been disconnected for 15 minutes | The market-data log for `upstream feed failed` |
+| `indus-optimized-site` | The site or its API has not answered for 5 minutes | `docker compose ps`, then the proxy and API logs |
+
+The price alarm relies on a crypto symbol in `MARKET_SYMBOLS`, because crypto trades at all hours. With only stocks configured it would start every night. A stock feed that stays subscribed but sends nothing does not raise an alarm, because that is normal outside trading hours.
+
+If all three start together, the host or its reporting is down. Check `systemctl status indus-health-report.timer` and `journalctl -u indus-health-report.service`.
 
 ## Upgrading to time-ordered indexes
 
@@ -86,7 +103,7 @@ An interrupted concurrent build leaves an invalid index. Drop it and build it ag
 
 ## Retention and rollback
 
-`market_data.apply_retention` is invoked daily. Archive required raw history before reducing `MARKET_RETENTION_DAYS`. Do not manually delete consumer identities ahead of retained data.
+The service removes expired rows at startup and daily, in small steps. It logs `retention maintenance failed` when a run stops early; the next run continues. The SQL function `market_data.apply_retention` is used only by images older than this behavior. Archive required raw history before reducing `MARKET_RETENTION_DAYS`, which must be between 7 and 3650. Do not manually delete consumer identities ahead of retained data.
 
 For a stream incident, stop new ingestion, route traffic to the last known-good service image, allow the writer to drain committed Kafka records, and preserve market-data tables and offsets for reconciliation. Do not drop partitions or topics during the rollback window.
 

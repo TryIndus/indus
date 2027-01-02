@@ -12,9 +12,10 @@ mock_provider "aws" {
 }
 
 variables {
-  account_id          = "111111111111"
-  vpc_cidr            = "10.52.0.0/16"
-  preview_domain_name = "optimized.indus.example.com"
+  account_id            = "111111111111"
+  vpc_cidr              = "10.52.0.0/16"
+  preview_domain_name   = "optimized.indus.example.com"
+  alert_email_addresses = ["on-call@example.com"]
   ecr_repository_arns = {
     platform-api = "arn:aws:ecr:us-east-1:111111111111:repository/indus-optimized/platform-api"
   }
@@ -23,8 +24,16 @@ variables {
 run "single_host_cost_profile" {
   command = plan
   assert {
-    condition     = length(aws_sns_topic.alerts) == 0 && length(aws_budgets_budget.monthly) == 0 && length(aws_route53_health_check.preview) == 0
-    error_message = "Supplementary alerts, budget notifications, and health checks must be absent by default."
+    condition     = length(aws_budgets_budget.monthly) == 0 && length(aws_route53_health_check.preview) == 0
+    error_message = "Budget notifications and the external health check must be absent by default."
+  }
+  assert {
+    condition     = toset(keys(aws_cloudwatch_metric_alarm.production)) == toset(["price-age", "price-feed", "site"]) && length(aws_sns_topic_subscription.alerts) == 1
+    error_message = "Price and site alarms must reach someone even without supplementary monitoring."
+  }
+  assert {
+    condition     = alltrue([for alarm in aws_cloudwatch_metric_alarm.production : alarm.treat_missing_data == "breaching"])
+    error_message = "A host that stops reporting must raise the alarm."
   }
   assert {
     condition     = length(aws_cloudwatch_metric_alarm.host_status) == 0 && length(aws_db_event_subscription.database) == 0 && length(aws_iam_role_policy_attachment.cloudwatch) == 0
@@ -88,14 +97,22 @@ run "single_host_cost_profile" {
   }
 }
 
+run "alarms_without_a_recipient_are_reported" {
+  command = plan
+  variables {
+    alert_email_addresses = []
+  }
+  expect_failures = [check.alert_recipients]
+}
+
 run "supplementary_monitoring_can_be_restored" {
   command = plan
   variables {
     enable_supplementary_monitoring = true
   }
   assert {
-    condition     = length(aws_sns_topic.alerts) == 1 && length(aws_budgets_budget.monthly) == 1 && length(aws_route53_health_check.preview) == 1
-    error_message = "Enabling the flag must provision alerts, budget notifications, and HTTPS health checks."
+    condition     = length(aws_budgets_budget.monthly) == 1 && length(aws_route53_health_check.preview) == 1
+    error_message = "Enabling the flag must provision budget notifications and the external health check."
   }
   assert {
     condition     = length(aws_cloudwatch_metric_alarm.host_status) == 1 && length(aws_db_event_subscription.database) == 1 && length(aws_iam_role_policy_attachment.cloudwatch) == 1

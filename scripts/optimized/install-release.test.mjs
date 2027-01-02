@@ -38,6 +38,13 @@ test('a release needs every service running, not only the web proxy', () => {
   }
 });
 
+test('a release needs a passing health check where a service has one', () => {
+  assert.match(runningServices({ ...healthy, 'market-data': 'running 0 healthy' }), /market-data running 0 healthy/);
+  for (const health of ['starting', 'unhealthy']) {
+    assert.equal(runningServices({ ...healthy, 'market-data': `running 0 ${health}` }), '', health);
+  }
+});
+
 test('a worker that restarted between two checks is not the same as a stable one', () => {
   assert.notEqual(runningServices(healthy), runningServices({ ...healthy, sidekiq: 'running 1' }));
 });
@@ -73,4 +80,33 @@ test('a failed release keeps a market-data image that has already migrated the d
   for (const health of ['starting', 'unhealthy', '']) {
     assert.equal(restore(health), 'WEB_IMAGE=r/web@sha256:old\nMARKET_DATA_IMAGE=r/market@sha256:old\n');
   }
+});
+
+test('only images that neither the current nor the previous release uses are removed', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'indus-installer-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const removed = () => execFileSync('bash', ['-euo', 'pipefail', '-c', `
+    docker() {
+      case "$1 $2" in
+        'image inspect') case "\${@: -1}" in *:new) echo id-new ;; *:old) echo id-old ;; *) return 1 ;; esac ;;
+        'image ls') printf '%s\\n' 'id-new r/indus-optimized/web' 'id-old r/indus-optimized/web' 'id-older r/indus-optimized/web' 'id-other valkey/valkey' ;;
+        'image rm') echo "$3" >&2; return 1 ;;
+      esac
+    }
+    ${shellFunction('remove_old_images').replace('>/dev/null 2>&1', '2>&1')}
+    remove_old_images "$1"`, 'bash', directory], { encoding: 'utf8' }).trim();
+  assert.equal(removed(), '', 'nothing is removed without a known release');
+  writeFileSync(join(directory, 'release.env'), 'WEB_IMAGE=r/indus-optimized/web:new\n');
+  writeFileSync(join(directory, 'previous-release.env'), 'WEB_IMAGE=r/indus-optimized/web:old\nMARKET_DATA_IMAGE=r/indus-optimized/market-data:gone\n');
+  assert.equal(removed(), 'id-older');
+});
+
+test('the deploy step sends every host file that a release installs', () => {
+  const workflow = readFileSync(fileURLToPath(new URL('../../.github/workflows/optimized-application.yml', import.meta.url)), 'utf8');
+  const step = workflow.split(/^      - /m).find((candidate) => candidate.includes('indus-optimized-reviewed-release'));
+  const sent = [...step.matchAll(/echo '\$(\w+_b64)' \| base64 -d \| sudo tee \/opt\/indus-optimized\/([\w.-]+)/g)];
+  for (const [, variable] of sent) assert.match(step, new RegExp(`^\\s+${variable}="\\$\\(base64 < `, 'm'), variable);
+  const files = sent.map(([, , file]) => file);
+  const units = [...installer.matchAll(/\$release_dir\/([\w-]+\.(?:service|timer))/g)].map(([, file]) => file);
+  for (const file of [...units, 'report-health.sh', 'compose.yaml', 'release.env']) assert.ok(files.includes(file), file);
 });

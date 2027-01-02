@@ -23,6 +23,9 @@ RUN apt-get update -qq && \
     ln -s /usr/lib/$(uname -m)-linux-gnu/libjemalloc.so.2 /usr/local/lib/libjemalloc.so && \
     rm -rf /var/lib/apt/lists /var/cache/apt/archives
 
+# Ruby bundles a debugger that the application never loads and that has known vulnerabilities.
+RUN gem uninstall debug --all --executables --install-dir "$(ruby -e 'print Gem.default_dir')"
+
 # Set production environment variables and enable jemalloc for reduced memory usage and latency.
 ENV RAILS_ENV="production" \
     BUNDLE_DEPLOYMENT="1" \
