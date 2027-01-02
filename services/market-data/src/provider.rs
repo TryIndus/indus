@@ -268,6 +268,7 @@ async fn run_feed(
         if *shutdown.borrow() {
             return Ok(());
         }
+        let started = time::Instant::now();
         match connect_and_consume(
             &url,
             feed,
@@ -286,8 +287,9 @@ async fn run_feed(
             Ok(()) => warn!(?feed, "upstream disconnected"),
             Err(error) => warn!(?feed, %error, "upstream feed failed"),
         }
-        if health.feed_connected(feed) {
-            // This connection worked, so the next failure is a new one.
+        if health.feed_connected(feed) && started.elapsed() >= limits.stable {
+            // This connection worked, so the next failure is a new one. One that is confirmed and
+            // dropped at once did not, and retrying it without a delay could get the account limited.
             attempt = 0;
         }
         health.set_feed_connected(feed, false);

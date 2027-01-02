@@ -62,6 +62,8 @@ pub struct FeedLimits {
     pub ping_interval: Duration,
     /// Time without any frame, including replies to pings, before the connection counts as dead.
     pub silence: Duration,
+    /// Time a connection must last before the next failure is retried without a growing delay.
+    pub stable: Duration,
 }
 
 impl Default for FeedLimits {
@@ -70,6 +72,7 @@ impl Default for FeedLimits {
             subscribe: Duration::from_secs(15),
             ping_interval: Duration::from_secs(20),
             silence: Duration::from_secs(90),
+            stable: Duration::from_secs(60),
         }
     }
 }

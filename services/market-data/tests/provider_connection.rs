@@ -53,6 +53,7 @@ impl Client {
                 subscribe: Duration::from_millis(500),
                 ping_interval: Duration::from_millis(100),
                 silence: Duration::from_millis(500),
+                stable: Duration::from_secs(60),
             },
         };
         let task = tokio::spawn(provider::run(

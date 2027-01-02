@@ -595,7 +595,10 @@ async fn retention_removes_only_expired_rows_and_works_through_a_backlog() {
                ask_price, bid_size, ask_size, provider_sequence, occurred_at)
              VALUES (gen_random_uuid(), 'MSFT', 'equity', now() - interval '4 days', 1, 2, 1, 1, 0,
                now() - interval '4 days')
-             RETURNING event_id, occurred_at)
+             RETURNING event_id, occurred_at),
+         identity AS (
+           INSERT INTO market_data.consumed_events (event_id, topic, occurred_at, consumed_at)
+             SELECT event_id, 'market.quotes.v1', occurred_at, occurred_at FROM quote)
          INSERT INTO market_data.direct_event_journal (event_id, occurred_at, topic, payload, recorded_at)
            SELECT event_id, occurred_at, 'market.quotes.v1', '', occurred_at FROM quote;
          INSERT INTO market_data.rejected_events (event_id, topic, reason, payload, rejected_at)
@@ -611,7 +614,7 @@ async fn retention_removes_only_expired_rows_and_works_through_a_backlog() {
     // The quote from four days ago stays, and only its copy in the journal is gone.
     for (table, expected) in [
         ("quotes", 2),
-        ("consumed_events", 1),
+        ("consumed_events", 2),
         ("direct_event_journal", 1),
         ("rejected_events", 1),
     ] {
@@ -630,6 +633,41 @@ async fn retention_removes_only_expired_rows_and_works_through_a_backlog() {
     assert!(expired_partition);
     assert!(store.last_stored_at().await.unwrap().is_some());
     store.run_retention(90).await.unwrap();
+
+    // A bar whose identity has expired is not stored twice, and does not fail its batch.
+    let bar = unique_events("replayed").remove(0);
+    for batch in [false, true, false] {
+        sqlx::raw_sql(
+            "DELETE FROM market_data.direct_event_journal; DELETE FROM market_data.consumed_events",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        if batch {
+            store
+                .persist_direct_batch(std::slice::from_ref(&bar))
+                .await
+                .unwrap();
+        } else {
+            store.persist_direct(&bar).await.unwrap();
+        }
+        let bars = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM market_data.bars")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(bars, 1);
+    }
+
+    // A step that cannot run does not keep the journal from being expired.
+    sqlx::raw_sql(
+        "UPDATE market_data.direct_event_journal SET recorded_at = now() - interval '4 days';
+         ALTER TABLE market_data.bars RENAME TO hidden",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    store.run_retention(90).await.unwrap_err();
+    assert_eq!(journal_end(&pool).await, 0);
 
     drop(store);
     pool.close().await;

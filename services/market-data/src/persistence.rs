@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 use thiserror::Error;
-use tracing::info;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
@@ -200,55 +200,95 @@ impl PostgresStore {
         .await
     }
 
-    /// Removes expired data. It works in small steps beside ingestion, and one that fails leaves
-    /// the rest for the next run.
+    /// Removes expired data in small steps beside ingestion. Each step runs even if another failed,
+    /// because one that keeps failing must not let the other tables fill the disk.
     pub async fn run_retention(&self, retention_days: u32) -> Result<(), StoreError> {
-        self.ensure_partitions().await?;
-        for (table, column, days) in [
-            ("bars", "window_start", retention_days),
-            ("quotes", "observed_at", retention_days.min(RAW_QUOTE_DAYS)),
-            ("feed_measurements", "measured_at", retention_days),
-        ] {
-            self.drop_expired_partitions(table, days).await?;
-            // The default partition is normally empty, so this reads almost nothing.
-            answered(async {
-                sqlx::query(&format!(
-                    "DELETE FROM market_data.{table}_default \
-                     WHERE {column} < now() - make_interval(days => $1)"
-                ))
-                .bind(interval_days(days))
-                .execute(&self.pool)
-                .await?;
-                Ok(())
-            })
-            .await?;
+        let quote_days = retention_days.min(RAW_QUOTE_DAYS);
+        let results = [
+            // The journal is first because it grows fastest, and because it refers to identities.
+            (
+                "journal",
+                self.expire(
+                    "DELETE FROM market_data.direct_event_journal WHERE sequence IN ( \
+                       SELECT sequence FROM market_data.direct_event_journal \
+                       WHERE recorded_at < now() - make_interval(days => $1) \
+                       ORDER BY recorded_at LIMIT $2)",
+                    retention_days.min(JOURNAL_DAYS),
+                )
+                .await,
+            ),
+            (
+                "bars",
+                self.expire_partitioned("bars", "window_start", retention_days)
+                    .await,
+            ),
+            (
+                "quotes",
+                self.expire_partitioned("quotes", "observed_at", quote_days)
+                    .await,
+            ),
+            (
+                "feed measurements",
+                self.expire_partitioned("feed_measurements", "measured_at", retention_days)
+                    .await,
+            ),
+            // A month whose rows are in the default partition cannot get its own, so this runs after
+            // expired rows have left it.
+            ("partitions", self.ensure_partitions().await),
+            // Quotes stay up to a month past their limit, and an identity must outlast its quote.
+            (
+                "event identities",
+                self.expire(
+                    "DELETE FROM market_data.consumed_events WHERE (occurred_at, event_id) IN ( \
+                       SELECT occurred_at, event_id FROM market_data.consumed_events \
+                       WHERE occurred_at < now() - make_interval(days => $1) \
+                         AND consumed_at < now() - make_interval(days => $1) \
+                       ORDER BY occurred_at, event_id LIMIT $2)",
+                    retention_days.max(quote_days + 31).saturating_add(7),
+                )
+                .await,
+            ),
+            (
+                "rejected events",
+                self.expire(
+                    "DELETE FROM market_data.rejected_events WHERE id IN ( \
+                       SELECT id FROM market_data.rejected_events \
+                       WHERE rejected_at < now() - make_interval(days => $1) \
+                       ORDER BY id LIMIT $2)",
+                    retention_days,
+                )
+                .await,
+            ),
+        ];
+        let mut outcome = Ok(());
+        for (step, result) in results {
+            if let Err(error) = result {
+                warn!(step, %error, "retention step failed");
+                outcome = Err(error);
+            }
         }
-        self.expire(
-            "DELETE FROM market_data.direct_event_journal WHERE sequence IN ( \
-               SELECT sequence FROM market_data.direct_event_journal \
-               WHERE recorded_at < now() - make_interval(days => $1) \
-               ORDER BY recorded_at LIMIT $2)",
-            retention_days.min(JOURNAL_DAYS),
-        )
+        outcome
+    }
+
+    async fn expire_partitioned(
+        &self,
+        table: &str,
+        column: &str,
+        days: u32,
+    ) -> Result<(), StoreError> {
+        // The default partition is normally empty, so this reads almost nothing.
+        answered(async {
+            sqlx::query(&format!(
+                "DELETE FROM market_data.{table}_default \
+                 WHERE {column} < now() - make_interval(days => $1)"
+            ))
+            .bind(interval_days(days))
+            .execute(&self.pool)
+            .await?;
+            Ok(())
+        })
         .await?;
-        // Identities outlast the data they protect from being stored twice.
-        self.expire(
-            "DELETE FROM market_data.consumed_events WHERE (occurred_at, event_id) IN ( \
-               SELECT occurred_at, event_id FROM market_data.consumed_events \
-               WHERE occurred_at < now() - make_interval(days => $1) \
-                 AND consumed_at < now() - make_interval(days => $1) \
-               ORDER BY occurred_at, event_id LIMIT $2)",
-            retention_days.saturating_add(7),
-        )
-        .await?;
-        self.expire(
-            "DELETE FROM market_data.rejected_events WHERE id IN ( \
-               SELECT id FROM market_data.rejected_events \
-               WHERE rejected_at < now() - make_interval(days => $1) \
-               ORDER BY id LIMIT $2)",
-            retention_days,
-        )
-        .await
+        self.drop_expired_partitions(table, days).await
     }
 
     /// Runs a batched deletion until nothing expired is left. The statement must compare with
@@ -511,13 +551,15 @@ impl PostgresStore {
 
         match event {
             NormalizedEvent::Bar(event) => {
+                // Bars can outlast their identities by weeks, and a replayed one is already stored.
                 sqlx::query(
                     "INSERT INTO market_data.bars \
                      (event_id, symbol, asset_class, interval_name, window_start, window_end, \
                       open_price, high_price, low_price, close_price, volume, trade_count, \
                       volume_weighted_price, provider_sequence, occurred_at) \
                      VALUES ($1,$2,$3,$4,$5,$6,$7::numeric,$8::numeric,$9::numeric,$10::numeric, \
-                             $11::numeric,$12,NULLIF($13,'')::numeric,$14,$15)",
+                             $11::numeric,$12,NULLIF($13,'')::numeric,$14,$15) \
+                     ON CONFLICT DO NOTHING",
                 )
                 .bind(event_id)
                 .bind(event.symbol)
@@ -780,7 +822,8 @@ impl BarRows {
                          $11::text[], $12::bigint[], $13::text[], $14::bigint[], $15::timestamptz[]) \
                AS batch(event_id, symbol, asset_class, interval_name, window_start, window_end, \
                         open, high, low, close, volume, trade_count, vwap, provider_sequence, \
-                        occurred_at)",
+                        occurred_at) \
+             ON CONFLICT DO NOTHING",
         )
         .bind(self.event_id)
         .bind(self.symbol)
